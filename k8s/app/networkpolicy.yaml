@@ -1,0 +1,54 @@
+# Default deny: nothing gets in or out of the namespace unless allowed below.
+# Neither app needs outbound traffic (no DNS, no external APIs), so there are no egress rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: spin-app
+  labels:
+    app.kubernetes.io/part-of: spin-app
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-traefik-to-frontend
+  namespace: spin-app
+  labels:
+    app.kubernetes.io/part-of: spin-app
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spin-frontend
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-traefik-to-backend
+  namespace: spin-app
+  labels:
+    app.kubernetes.io/part-of: spin-app
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spin-backend
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 5000

@@ -1,0 +1,39 @@
+# One-off helper to copy an existing wheels.db into the spin-data volume (docs/kubernetes.md, step 4).
+# Only run it while the backend is not running: SQLite must have a single writer.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spin-migrate
+  namespace: spin-app
+  labels:
+    app.kubernetes.io/name: spin-migrate
+    app.kubernetes.io/part-of: spin-app
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 100m, memory: 64Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: spin-data
