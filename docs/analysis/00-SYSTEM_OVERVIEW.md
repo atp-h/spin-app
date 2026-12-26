@@ -1,124 +1,138 @@
-# 00 — System Overview
+# 00 · System Overview (系统概述)
+
+Commit analysed: `4468d20`. All paths are relative to the repository root.
 
 ## 1. What the system is
 
-A two-tier web app with two independent features in one UI:
+A two-part web app for a friend group:
 
-1. **Spin The Wheel**: users create named wheels with text items, spin a canvas wheel, and every result is stored. Per-wheel history and win counts are shown.
-2. **Beerpong hub**: players with a presence flag, 2-player teams, match results with scores, and a matchmaker that builds two duos from present players.
+1. **Spin the wheel**: named wheels with (optionally weighted) items; every spin result is stored and turned into a leaderboard. [VERIFY: backend/server.js:205-301]
+2. **Beerpong league**: players, two-player teams ("duo's"), matches, evenings ("sessions"), Elo ratings, a winner-stays-on queue and a knock-out tournament. [VERIFY: backend/server.js:303-680]
 
-A third tab, **Handleiding**, is a static Dutch help page. [VERIFY: frontend/src/components/Manual.js:3-46]
+The UI text is Dutch (e.g. `'Avond 1'`, `'Gelijkspel is niet mogelijk'`). [VERIFY: backend/server.js:107] [VERIFY: backend/server.js:618]
 
-## 2. Architecture
+## 2. Deployment topology
 
 ```
-                    Browser (React 18 SPA, CRA build)
- ┌───────────────────────────────────────────────────────────────────┐
- │ index.js ─▶ <App>                                                 │
- │   state: wheels, currentWheel, history, leaderboard, activeTab …  │
- │   ├── sidebar: wheel list + "create wheel" input                  │
- │   └── tabs ─┬─ 'wheel'    ─▶ <SpinWheel> <ItemList> <Scoreboard>  │
- │             ├─ 'beerpong' ─▶ <BeerpongScoreboard apiBaseUrl>      │
- │             └─ 'manual'   ─▶ <Manual>                             │
- └───────────────────────────────┬───────────────────────────────────┘
-                                 │ axios, JSON over HTTP, /api/*
-          ┌──────────────────────┴───────────────────────┐
-          │ (prod) host nginx :80  /api → :5000, / → :3000│  nginx.conf
-          └──────────────────────┬───────────────────────┘
-                                 ▼
- ┌───────────────────────────────────────────────────────────────────┐
- │ backend/server.js  (Express 4, cors(), express.json())            │
- │   startup: CREATE TABLE IF NOT EXISTS … + ALTER TABLE migration   │
- │   routes: /api/wheels*, /api/spins, /api/players*, /api/teams*,   │
- │           /api/matches*                                           │
- │   better-sqlite3 (synchronous) ─▶ backend/wheels.db               │
- └───────────────────────────────────────────────────────────────────┘
+ Phone / TV browser (PWA)
+        │  HTTP :80
+        ▼
+ ┌──────────────┐   /api  ──────────────▶ ┌──────────────────────────┐
+ │ nginx        │                          │ backend  (node server.js)│
+ │ (host, opt.) │   /     ──▶ ┌─────────┐  │ Express :5000            │
+ └──────────────┘             │frontend │  │ better-sqlite3 wheels.db │
+                              │serve -s │  │ daily backups/ (keep 7)  │
+                              │ :3000   │  └──────────────────────────┘
+                              └─────────┘
+      docker-compose: both containers on network_mode: host
 ```
 
-Evidence:
-- React root and StrictMode. [VERIFY: frontend/src/index.js:6-11]
-- Tab switch and which components each tab renders. [VERIFY: frontend/src/App.js:216-269]
-- Express setup, CORS, JSON body parsing. [VERIFY: backend/server.js:6-7] [VERIFY: backend/server.js:79-80]
-- One synchronous better-sqlite3 connection to `wheels.db` next to `server.js`. [VERIFY: backend/server.js:9]
-- Listens on `process.env.PORT || 5000`. [VERIFY: backend/server.js:7] [VERIFY: backend/server.js:479-481]
-- nginx routes `/api` to `localhost:5000` and `/` to `localhost:3000`. [VERIFY: nginx.conf:1-7] [VERIFY: nginx.conf:13-29]
+| Piece | Evidence |
+|-------|----------|
+| nginx routes `/api` → `localhost:5000`, `/` → `localhost:3000` | [VERIFY: nginx.conf:1-7] [VERIFY: nginx.conf:13-29] |
+| Frontend image: CRA build, served by `serve -s build -l 3000` | [VERIFY: Dockerfile.frontend:1-23] |
+| Backend image: `node:18-alpine`, `npm start` on 5000 | [VERIFY: Dockerfile.backend:1-11] |
+| Both services use `network_mode: host`; backend gets `APP_PIN`, `CORS_ORIGIN`; `./backend` is bind-mounted to `/app` so `wheels.db` and `backups/` live on the host | [VERIFY: docker-compose.yml:1-21] |
+| CI workflow builds `--file Dockerfile` (a file that does not exist; see 06 §D1) | [VERIFY: .github/workflows/docker-image.yml:18] |
+| Dev: root `npm run dev` runs backend and frontend with `concurrently`; CRA proxies to `http://localhost:5000` | [VERIFY: package.json:5-9] [VERIFY: frontend/package.json:17] |
 
-## 3. Module inventory
+nginx is not part of `docker-compose.yml`; it is a sample config for a host-level reverse proxy (`server_name your-domain.com`). [VERIFY: nginx.conf:11]
 
-| Module | Responsibility | Evidence |
-|--------|----------------|----------|
-| `backend/server.js` | Schema, migration, all REST handlers | [VERIFY: backend/server.js:11-77] |
-| `backend/check_db.js` | Debug script: prints all `players` rows | [VERIFY: backend/check_db.js:1-10] |
-| `App.js` | Wheel CRUD state, spin persistence, tabs, API base URL | [VERIFY: frontend/src/App.js:9-16] |
-| `SpinWheel.js` | Canvas drawing, spin animation, winner selection | [VERIFY: frontend/src/components/SpinWheel.js:117-161] |
-| `ItemList.js` | Add/inline-edit/remove items of the current wheel | [VERIFY: frontend/src/components/ItemList.js:3-30] |
-| `Scoreboard.js` | Renders leaderboard table + recent-history list | [VERIFY: frontend/src/components/Scoreboard.js:3-48] |
-| `BeerpongScoreboard.js` | Players/Teams/History/Matchmaker sub-tabs | [VERIFY: frontend/src/components/BeerpongScoreboard.js:4-8] |
-| `Manual.js` | Static help text | [VERIFY: frontend/src/components/Manual.js:3-46] |
+## 3. Module map (模块关系)
 
-## 4. API base URL resolution
-
-```js
-let API_BASE_URL = process.env.REACT_APP_API_URL || '';
-if (hostname !== 'localhost' && hostname !== '127.0.0.1') API_BASE_URL = '';
-else if (!API_BASE_URL) API_BASE_URL = 'http://localhost:5000';
 ```
-[VERIFY: frontend/src/App.js:9-16]
+backend/server.js ─────────────────────────────────────────────────────────
+  schema + migrations (17-110) │ middleware: cors, json, version bump (114-127)
+  PIN gate (133-174)           │ wheels/spins (176-301)
+  computeStats / Elo (303-378) │ players (380-481) │ teams (483-546)
+  sessions (548-579)           │ matches (581-646) │ app_state (648-680)
+  runBackup (682-696)          │ listen + backup timer (698-706)
 
-| Where the page is opened | Resulting base | Effect |
-|--------------------------|----------------|--------|
-| Any non-localhost hostname | `''` | Relative `/api/...`, served by the same origin (nginx) |
-| localhost / 127.0.0.1, env var unset | `http://localhost:5000` | Cross-origin call straight to the backend; works because of `cors()` |
-| localhost, `REACT_APP_API_URL` set at build | that value | — |
+frontend/src
+  index.js ── App.js ─┬─ WheelPage.js ─┬─ SpinWheel.js (canvas, math, audio)
+   (SW reg)   (context│                ├─ ItemList.js
+              toasts, │                ├─ Scoreboard.js
+              PIN)    │                └─ Confetti.js
+                      ├─ BeerpongScoreboard.js ─┬─ beerpong/PlayTab.js ─┬─ TeamDraw.js (uses SpinWheel)
+                      │                         │                       └─ logic.js (pure)
+                      │                         ├─ beerpong/StandingsTab.js
+                      │                         ├─ beerpong/PlayersTab.js
+                      │                         ├─ beerpong/HistoryTab.js
+                      │                         └─ beerpong/common.js (Avatar, ScoreEntry, …)
+                      ├─ Manual.js, Modal.js, PinPrompt.js, Toasts.js
+  api.js  (axios wrapper + PIN header)   hooks.js (live version, AppContext)   utils.js
+public/service-worker.js (offline shell)  manifest.json (PWA)
+```
 
-Non-localhost hosts always override `REACT_APP_API_URL`, so the build arg in `Dockerfile.frontend` only matters on localhost. [VERIFY: Dockerfile.frontend:9-10] [VERIFY: frontend/src/App.js:12-13] The CRA dev-server `proxy` setting also exists, but on localhost the code uses an absolute URL, so the proxy is bypassed. [VERIFY: frontend/package.json:17]
+Evidence for the tree: [VERIFY: frontend/src/index.js:6-19] [VERIFY: frontend/src/App.js:2-9] [VERIFY: frontend/src/App.js:136-152] [VERIFY: frontend/src/components/WheelPage.js:2-8] [VERIFY: frontend/src/components/BeerpongScoreboard.js:5-9] [VERIFY: frontend/src/components/beerpong/PlayTab.js:6-10] [VERIFY: frontend/src/components/beerpong/TeamDraw.js:3]
 
-## 5. Deployment
+## 4. Backend API surface (接口清单)
 
-| Item | Value | Evidence |
-|------|-------|----------|
-| Backend image | `node:18-alpine`, `npm start` → `node server.js`, port 5000 | [VERIFY: Dockerfile.backend:1-12] [VERIFY: backend/package.json:5-6] |
-| Frontend image | Two-stage: CRA build, then `serve -s build -l 3000` | [VERIFY: Dockerfile.frontend:1-23] |
-| Networking | Both services use `network_mode: host` | [VERIFY: docker-compose.yml:6] [VERIFY: docker-compose.yml:13] |
-| Persistence | `./backend` bind-mounted to `/app`; `/app/node_modules` is an anonymous volume | [VERIFY: docker-compose.yml:14-16] |
-| Reverse proxy | `nginx.conf` is not part of compose; it targets a host-level nginx (`server_name your-domain.com`) | [VERIFY: nginx.conf:9-11] |
+Every PUT/DELETE has a POST alias "for clients that cannot send PUT/DELETE". [VERIFY: backend/server.js:258-262]
+🔒 = `requirePin` (only enforced when `APP_PIN` is set). [VERIFY: backend/server.js:144-166]
 
-Because of the bind mount, the live database is the `backend/wheels.db` file in the working tree. That file is tracked by git: it shows up in `git ls-files` and in the diffs of recent commits.
+| Method & path | Purpose | Evidence |
+|---------------|---------|----------|
+| GET `/api/version` | change counter for live updates | [VERIFY: backend/server.js:129-131] |
+| GET `/api/auth` | `{ pin_required }` | [VERIFY: backend/server.js:168-170] |
+| POST `/api/auth/check` | validates `X-App-Pin` | [VERIFY: backend/server.js:172-174] |
+| GET `/api/wheels`, GET `/api/wheels/:id` | list / one wheel, `items` JSON-parsed | [VERIFY: backend/server.js:177-203] |
+| POST `/api/wheels` | create | [VERIFY: backend/server.js:212-225] |
+| PUT `/api/wheels/:id` · POST `…/update` | rename / replace items | [VERIFY: backend/server.js:227-260] |
+| 🔒 DELETE `/api/wheels/:id` · POST `…/delete` | delete (spins cascade) | [VERIFY: backend/server.js:245-262] |
+| POST `/api/spins` | store one result | [VERIFY: backend/server.js:265-277] |
+| GET `/api/wheels/:id/history` | last 20 spins | [VERIFY: backend/server.js:279-286] |
+| GET `/api/wheels/:id/leaderboard` | `COUNT(*)` per item | [VERIFY: backend/server.js:288-301] |
+| GET `/api/players` | players + derived stats | [VERIFY: backend/server.js:380-386] |
+| GET `/api/players/:id/stats` | partners / opponents | [VERIFY: backend/server.js:389-428] |
+| POST `/api/players` | create (name, emoji) | [VERIFY: backend/server.js:430-444] |
+| POST `/api/players/:id/toggle-presence` | set `is_present` | [VERIFY: backend/server.js:446-456] |
+| POST `/api/players/:id/emoji` | set avatar emoji | [VERIFY: backend/server.js:458-467] |
+| 🔒 DELETE `/api/players/:id` · POST `…/delete` | delete player | [VERIFY: backend/server.js:469-481] |
+| GET `/api/teams` | teams + derived stats | [VERIFY: backend/server.js:484-490] |
+| POST `/api/teams` | find-or-create by name, re-link players | [VERIFY: backend/server.js:494-523] |
+| 🔒 DELETE `/api/teams/:id` · POST `…/delete` | delete team **and its matches** | [VERIFY: backend/server.js:527-546] |
+| GET `/api/sessions` | evenings + match counts | [VERIFY: backend/server.js:549-559] |
+| 🔒 POST `/api/sessions` | start a new evening | [VERIFY: backend/server.js:563-579] |
+| GET `/api/matches` | last 200, with team names | [VERIFY: backend/server.js:582-600] |
+| POST `/api/matches` | record; winner derived from scores | [VERIFY: backend/server.js:603-633] |
+| 🔒 DELETE `/api/matches/:id` · POST `…/delete` | delete match | [VERIFY: backend/server.js:635-646] |
+| GET / PUT / POST `/api/state/:key` | `queue` or `tournament` JSON doc | [VERIFY: backend/server.js:649-680] |
 
-## 6. REST API surface
+## 5. Cross-cutting mechanisms
 
-| Method & path | Handler lines | Used by frontend? |
-|---------------|---------------|-------------------|
-| `GET /api/wheels` | [VERIFY: backend/server.js:82-93] | Yes, `fetchWheels` |
-| `GET /api/wheels/:id` | [VERIFY: backend/server.js:95-108] | No |
-| `POST /api/wheels` | [VERIFY: backend/server.js:110-122] | Yes |
-| `PUT /api/wheels/:id` | [VERIFY: backend/server.js:124-139] | No (duplicate) |
-| `POST /api/wheels/:id/update` | [VERIFY: backend/server.js:141-156] | Yes [VERIFY: frontend/src/App.js:88] |
-| `DELETE /api/wheels/:id` | [VERIFY: backend/server.js:158-169] | No (duplicate) |
-| `POST /api/wheels/:id/delete` | [VERIFY: backend/server.js:171-182] | Yes [VERIFY: frontend/src/App.js:101] |
-| `POST /api/spins` | [VERIFY: backend/server.js:185-197] | Yes |
-| `GET /api/wheels/:id/history` | [VERIFY: backend/server.js:199-206] | Yes |
-| `GET /api/wheels/:id/leaderboard` | [VERIFY: backend/server.js:208-221] | Yes |
-| `GET /api/players` | [VERIFY: backend/server.js:224-231] | Yes |
-| `POST /api/players` | [VERIFY: backend/server.js:233-246] | Yes |
-| `POST /api/players/:id/win` | [VERIFY: backend/server.js:248-258] | No |
-| `POST /api/players/:id/toggle-presence` | [VERIFY: backend/server.js:260-269] | Yes |
-| `DELETE /api/players/:id` | [VERIFY: backend/server.js:271-279] | No (duplicate) |
-| `POST /api/players/:id/delete` | [VERIFY: backend/server.js:282-290] | Yes |
-| `GET /api/teams` | [VERIFY: backend/server.js:293-307] | Yes |
-| `POST /api/teams` | [VERIFY: backend/server.js:309-347] | Yes, matchmaker |
-| `DELETE /api/teams/:id` | [VERIFY: backend/server.js:396-405] | No (duplicate) |
-| `POST /api/teams/:id/delete` | [VERIFY: backend/server.js:407-416] | Yes |
-| `GET /api/matches` | [VERIFY: backend/server.js:350-368] | Yes |
-| `POST /api/matches` | [VERIFY: backend/server.js:370-394] | Yes |
-| `DELETE /api/matches/:id` | [VERIFY: backend/server.js:418-446] | No (duplicate) |
-| `POST /api/matches/:id/delete` | [VERIFY: backend/server.js:449-477] | Yes |
+| Mechanism | Summary | Detail in |
+|-----------|---------|-----------|
+| Live updates | non-GET with status < 400 bumps `dataVersion`; clients poll every 4 s while visible | 02 §2 · [VERIFY: backend/server.js:119-127] [VERIFY: frontend/src/hooks.js:4-38] |
+| Optional PIN | timing-safe compare, 5 fails/min lockout per `req.ip` | 05 §1 · [VERIFY: backend/server.js:134-162] |
+| Derived stats | stats/Elo recomputed from `matches` on each read | 04 §1 · [VERIFY: backend/server.js:303-305] |
+| Backups | `db.backup()` at start and every 24 h, keep newest 7 | 05 §6 · [VERIFY: backend/server.js:682-705] |
+| PWA | service worker in production builds only; `/api/*` never cached | 02 §8 · [VERIFY: frontend/src/index.js:13-19] [VERIFY: frontend/public/service-worker.js:1-4] |
+| Device-local state | last wheel, elimination mode, sound, stored PIN in `localStorage` | 01 §4 · [VERIFY: frontend/src/components/WheelPage.js:11-12] [VERIFY: frontend/src/App.js:11-17] [VERIFY: frontend/src/api.js:14] |
 
-The frontend calls only the POST variants for update and delete. [VERIFY: frontend/src/components/BeerpongScoreboard.js:70] [VERIFY: frontend/src/components/BeerpongScoreboard.js:81] [VERIFY: frontend/src/components/BeerpongScoreboard.js:92] Each `PUT`/`DELETE` route and its POST twin have identical bodies, so a fix to one must be copied to the other.
+## 6. Configuration (环境变量)
 
-There is no authentication or authorization on any route. `cors()` is called with no options, which allows any origin. [VERIFY: backend/server.js:79]
+| Variable | Default | Evidence |
+|----------|---------|----------|
+| `PORT` | 5000 | [VERIFY: backend/server.js:9] |
+| `DB_PATH` | `backend/wheels.db` | [VERIFY: backend/server.js:10] |
+| `BACKUP_DIR` | `<dir of DB>/backups` | [VERIFY: backend/server.js:11] |
+| `APP_PIN` | empty → PIN off | [VERIFY: backend/server.js:13] |
+| `CORS_ORIGIN` | unset → `cors()` default (any origin) | [VERIFY: backend/server.js:115] |
+| `BACKUPS` | anything but `off` → enabled | [VERIFY: backend/server.js:702] |
+| `REACT_APP_API_URL` | build-time; only used when the page host is `localhost`/`127.0.0.1` | [VERIFY: frontend/src/api.js:3-10] [VERIFY: Dockerfile.frontend:9-10] |
+
+## 7. Tests
+
+| Suite | Runner | Scope | Evidence |
+|-------|--------|-------|----------|
+| `backend/test/api.test.js` | `node --test` | real Express app on port 0, temp DB, `APP_PIN=1234` | [VERIFY: backend/test/api.test.js:1-27] [VERIFY: backend/package.json:8] |
+| `frontend/src/__tests__/*.test.js` | `react-scripts test` | components driven against `createTestServer`, an in-memory imitation of the API | [VERIFY: frontend/src/testServer.js:1-3] |
+
+Tests were **not run** for this analysis: no `node_modules` exist in the checkout.
 
 ## Verification checklist
-- [x] Every module listed has a file reference
-- [x] Route table generated from `app.(get|post|put|delete)` occurrences in `server.js`
-- [x] Frontend usage taken from the axios call sites
+
+- [x] Every route in `server.js` (`grep -n "app\.(get|post|put|delete)"`) appears in §4.
+- [x] Topology rows cite the compose, Docker and nginx files.
+- [x] Module tree matches the import statements cited.

@@ -1,77 +1,115 @@
-# 06 — Key Questions, Defects and Pitfalls
+# 06 · Key Questions, Defects & Pitfalls (问题解答)
 
-## Part A — Why / How
+Commit `4468d20`. Part A answers design questions. Part B lists defects found in this analysis, ordered by impact. Every item cites code. Nothing here has been fixed: this is a documentation-only pass.
 
-### Q1. Why is the spin winner chosen before the animation?
-It guarantees a uniform outcome and an exact landing, independent of frame rate. The target rotation is derived from the winner (03 §3). [VERIFY: frontend/src/components/SpinWheel.js:123-135]
+## Part A: Why / How
 
-### Q2. Why does the frontend call `POST …/update` and `POST …/delete` instead of `PUT`/`DELETE`?
-The code doesn't say. What it does show: the POST twins were added alongside the originals (commit `dc2c42f`, "delete knop fix"), the comment calls them "Post-based delete fallback", and only the POST twins are called from the UI. [VERIFY: backend/server.js:281] [VERIFY: backend/server.js:448] [VERIFY: frontend/src/App.js:88] [VERIFY: frontend/src/App.js:101]
+**Q1. Why compute stats on every read instead of storing them?**
+So they "can never drift from the match history". Deleting a match or a team needs no repair logic, and Elo stays consistent with the order of matches. [VERIFY: backend/server.js:303-305] The cost is a full replay per request (04 §1). At friend-group scale that is cheap; it would need caching or incremental Elo at thousands of matches.
 
-### Q3. How does the frontend find the API?
-On a non-localhost host it uses relative URLs, which nginx proxies. On localhost it uses `REACT_APP_API_URL`, falling back to `http://localhost:5000`. [VERIFY: frontend/src/App.js:9-16] See 00 §4.
+**Q2. Why does the client pick the spin winner instead of the animation deciding it?**
+The winner is drawn by weight first, then the animation is solved to land on it (03 §3). The probability is then exactly `w/W`, independent of frame timing or easing rounding. [VERIFY: frontend/src/components/SpinWheel.js:288-292]
 
-### Q4. Are foreign keys actually enforced?
-Yes. `better-sqlite3` is compiled with `SQLITE_DEFAULT_FOREIGN_KEYS=1`, even though `server.js` never sets the pragma. Cascades work, and deleting a team referenced by a match fails. See 01 §1.6.
+**Q3. Why are weight-1 items stored as plain strings?**
+Compatibility with wheels created before weights existed. The server accepts both forms. [VERIFY: frontend/src/components/WheelPage.js:30-31] [VERIFY: backend/server.js:205-210]
 
-### Q5. How are teams identified?
-By name: the sorted player names joined with `" & "`. [VERIFY: frontend/src/components/BeerpongScoreboard.js:101-112] See 04 §2.
+**Q4. Why POST aliases for PUT/DELETE?**
+"For clients that cannot send PUT/DELETE"; the frontend uses only the POST forms. [VERIFY: backend/server.js:258] [VERIFY: frontend/src/api.js:36-40]
 
-### Q6. Where do win counts come from?
-From counters updated in the match insert and delete transactions, not from a query over `matches`. [VERIFY: backend/server.js:377-385] [VERIFY: backend/server.js:455-463] See 04 §4 for when they drift.
+**Q5. How do several phones stay in sync without WebSockets?**
+A global change counter polled every 4 s (02 §2). It is simple and works through any proxy. The trade-offs are up to ~4 s latency and that any change refetches everything a page shows. [VERIFY: backend/server.js:118-131] [VERIFY: frontend/src/hooks.js:4]
 
-### Q7. Which players can be picked in the matchmaker?
-Only players with `is_present` truthy, both in the dropdowns and in the shuffle. [VERIFY: frontend/src/components/BeerpongScoreboard.js:226] [VERIFY: frontend/src/components/BeerpongScoreboard.js:346] [VERIFY: frontend/src/components/BeerpongScoreboard.js:216] The manual History form lists **all** teams, with no presence filter. [VERIFY: frontend/src/components/BeerpongScoreboard.js:303]
+**Q6. What does the PIN protect, and what doesn't it?**
+Protected: delete wheel / player / team / match, start a new evening. [VERIFY: backend/server.js:261-262] [VERIFY: backend/server.js:480-481] [VERIFY: backend/server.js:545-546] [VERIFY: backend/server.js:563] [VERIFY: backend/server.js:645-646]
+Not protected, though just as destructive in effect:
+- Replacing a wheel's items with `[]` (an empty list is valid). [VERIFY: backend/server.js:206] [VERIFY: backend/server.js:259-260]
+- Clearing the queue or tournament (`value: null`). [VERIFY: backend/server.js:665-666]
+- Re-linking a team to other players (04 §3.5). [VERIFY: backend/server.js:507-511]
 
-### Q8. How much history is kept and shown?
-Everything is kept. Display is capped at 20 spins per wheel and the 100 most recent matches. [VERIFY: backend/server.js:201] [VERIFY: backend/server.js:362]
+The PIN is a guard against accidental deletes in a trusted group, not access control.
 
-### Q9. Where is the data stored in Docker?
-In `backend/wheels.db` in the host checkout, via the `./backend:/app` bind mount. [VERIFY: docker-compose.yml:14-15] The file is tracked by git.
+**Q7. What does "tonight" mean?**
+Matches whose `session_id` equals the newest session. A new evening is started by hand (🌙 Nieuwe avond), not by the clock. [VERIFY: backend/server.js:112] [VERIFY: backend/server.js:341] [VERIFY: frontend/src/components/beerpong/PlayersTab.js:67-76]
 
-## Part B — Defects found (ranked)
+**Q8. Why do team names matter so much?**
+A team *is* its name: find-or-create by name, with the name derived from the sorted member names. That makes "same two players = same team" hold without a separate lookup on member ids. [VERIFY: frontend/src/components/beerpong/logic.js:34-35] [VERIFY: backend/server.js:502-505]
 
-| # | Severity | Defect | Evidence | Suggested fix |
-|---|----------|--------|----------|---------------|
-| 1 | High | Deleting any team that has a match returns 500 (`FOREIGN KEY constraint failed`) | [VERIFY: backend/server.js:67-69] [VERIFY: backend/server.js:407-416] | Refuse with a clear 409 message, or delete or archive its matches in the same transaction (and adjust counters) |
-| 2 | High | A re-added player isn't re-linked to their old team; later wins skip them | [VERIFY: frontend/src/components/BeerpongScoreboard.js:115-116] [VERIFY: backend/server.js:320-327] | Always `POST /api/teams` (server-side find-or-create), or key teams by player IDs |
-| 3 | Medium | Ties and NaN scores give the win to Team B | [VERIFY: frontend/src/components/BeerpongScoreboard.js:142] | Reject `score_a === score_b` and non-numbers in both the client and the server |
-| 4 | Medium | `POST /api/matches` has no validation (A ≠ B, winner ∈ {A,B}, scores present) | [VERIFY: backend/server.js:370-375] | Validate on the server, and compute `winner_id` there from the scores |
-| 5 | Medium | Win counters drift when membership changes; `MAX(0, …)` hides it | [VERIFY: backend/server.js:425-432] | Derive wins with `COUNT(*)` on read; add `match_players` for per-player history |
-| 6 | Medium | Biased shuffle (`sort(() => 0.5 − random)`) | [VERIFY: frontend/src/components/BeerpongScoreboard.js:221] | Fisher–Yates |
-| 7 | Medium | Switching wheels mid-spin: the uncancelled rAF loop posts the result to the old wheel and overwrites the scoreboard with the old wheel's data | [VERIFY: frontend/src/components/SpinWheel.js:140-160] [VERIFY: frontend/src/App.js:137-150] [VERIFY: frontend/src/App.js:232-236] | Keep the rAF id in a ref and cancel it in an effect cleanup; disable the sidebar while spinning |
-| 8 | Medium | Live DB tracked in git and bind-mounted, so a `git pull`/`checkout` can overwrite real data | [VERIFY: docker-compose.yml:14-15] | `.gitignore` it; use a `data/` directory or a named volume; set the DB path from an env var |
-| 9 | Low | The "New wheel name" input is prefilled with the selected wheel's name, so Create right away makes a duplicate | [VERIFY: frontend/src/App.js:154] [VERIFY: frontend/src/App.js:69-74] | Keep a separate state for the create input; clear it after create |
-| 10 | Low | The wheel "Edit" button only hides itself; there's no rename | [VERIFY: frontend/src/App.js:221-225] | Add a rename field, or remove the button |
-| 11 | Low | Every item edit re-fetches the scoreboard (new `currentWheel` reference) | [VERIFY: frontend/src/App.js:47-51] [VERIFY: frontend/src/App.js:90-92] | Depend on `currentWheel?.id` instead of the object |
-| 12 | Low | Spins are keyed by item text: renames orphan history; duplicate items merge | [VERIFY: backend/server.js:22] [VERIFY: backend/server.js:210-216] | Store stable item IDs (an `items` table) |
-| 13 | Low | Winner modal shows even when saving the spin fails | [VERIFY: frontend/src/App.js:138-148] | Surface the error, or retry |
-| 14 | Low | Item list uses index keys, which can misattribute inline-edit state after a removal | [VERIFY: frontend/src/components/ItemList.js:46] | Use stable IDs (follows from #12) |
-| 15 | Low | The migration swallows every error, not only "duplicate column" | [VERIFY: backend/server.js:37-41] | Check `PRAGMA table_info(players)` first |
-| 16 | Info | No auth; `cors()` allows any origin | [VERIFY: backend/server.js:79] | At minimum a shared secret, and restrict the CORS origin |
+**Q9. Why does deleting a team delete matches?**
+`matches` has FKs to `teams` without cascade, so the team row cannot go while matches reference it. The handler deletes the matches explicitly, and the UI warns first. [VERIFY: backend/server.js:525-533] [VERIFY: frontend/src/components/beerpong/StandingsTab.js:89-92]
 
-## Part C — Code-health observations
+**Q10. How do I reset everything for a new night without losing history?**
+Start a new evening. It sets everyone absent and clears the queue and tournament; matches and all-time ratings stay. [VERIFY: backend/server.js:561-572]
 
-| Observation | Evidence |
-|-------------|----------|
-| Every update and delete route is duplicated (`PUT`/`DELETE` + POST twin) with identical bodies | [VERIFY: backend/server.js:124-156] [VERIFY: backend/server.js:418-477] |
-| Unused endpoints: `GET /api/wheels/:id`, `POST /api/players/:id/win` | [VERIFY: backend/server.js:95] [VERIFY: backend/server.js:248] |
-| Unused code in `SpinWheel`: `containerRef` is never read, `isMobile` is only a dependency | [VERIFY: frontend/src/components/SpinWheel.js:11] [VERIFY: frontend/src/components/SpinWheel.js:15] |
-| `onKeyPress` is deprecated in React; prefer `onKeyDown` | [VERIFY: frontend/src/App.js:188] [VERIFY: frontend/src/components/ItemList.js:53] |
-| `mmResult` scores use `parseInt` with no NaN guard (same issue as the manual form) | [VERIFY: frontend/src/components/BeerpongScoreboard.js:387] [VERIFY: frontend/src/components/BeerpongScoreboard.js:389] |
-| No test suite exists; `frontend/package.json` has a `test` script but there are no test files | [VERIFY: frontend/package.json:14] |
-| The README API list includes `DELETE /api/matches/:id`, which the UI doesn't call, and omits the POST twins | [VERIFY: README.md:85-91] |
+**Q11. Where is data on a Docker host, and how do I restore a backup?**
+`./backend` is bind-mounted, so `backend/wheels.db` and `backend/backups/wheels-*.db` are on the host. [VERIFY: docker-compose.yml:18-21] [VERIFY: backend/server.js:10-11] To restore, stop the backend and copy a backup over `wheels.db`. Each backup is a complete SQLite file made by `db.backup()`. [VERIFY: backend/server.js:687]
 
-## Part D — Configuration guidance
+**Q12. Why is the service worker off in development?**
+"In development the service worker would cache the dev server's bundle and hide your changes." [VERIFY: frontend/src/index.js:13-15]
 
-| Scenario | What to do |
-|----------|------------|
-| Local dev | `npm run dev` from the root; the UI on `localhost:3000` calls `localhost:5000` directly [VERIFY: package.json:6] |
-| Public host behind nginx | Use `nginx.conf`; the frontend switches to relative URLs automatically [VERIFY: frontend/src/App.js:12-13] |
-| Different backend port | Set `PORT` [VERIFY: backend/server.js:7], and update nginx `upstream backend` [VERIFY: nginx.conf:5-7] and, for localhost, `REACT_APP_API_URL` |
-| Inspect players quickly | `node backend/check_db.js` [VERIFY: backend/check_db.js:5-6] |
+## Part B: Defects and risks found
+
+Impact: 🔴 broken now · 🟠 wrong in realistic use · 🟡 edge case / hygiene.
+
+### D1 🔴 CI workflow builds a Dockerfile that does not exist
+`docker build . --file Dockerfile` [VERIFY: .github/workflows/docker-image.yml:18], but the repo only has `Dockerfile.backend` and `Dockerfile.frontend` (`git ls-files` shows no `Dockerfile`). Every push to `main` and every PR therefore fails the "Docker Image CI" job. [VERIFY: .github/workflows/docker-image.yml:3-7]
+**Fix:** build both files (e.g. a matrix over `backend`/`frontend` with `--file Dockerfile.${{ matrix.target }}`), or run `docker compose build`. Consider adding `npm test` jobs as well.
+
+### D2 🟠 PIN lockout is shared by every client behind the proxy
+The bucket key is `req.ip` [VERIFY: backend/server.js:146]. `server.js` never sets `trust proxy` and `nginx.conf` sends no `X-Forwarded-For` [VERIFY: nginx.conf:13-20]. With the documented nginx → `localhost:5000` setup, every request therefore arrives from the proxy's loopback address. Five wrong PINs from **anyone** lock **everyone** out of protected actions for 60 s (429). [VERIFY: backend/server.js:148-151]
+**Fix:** `app.set('trust proxy', 'loopback')` plus `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in nginx.
+Related 🟡: `failedPinAttempts` entries are removed only after a correct PIN, so the map keeps one entry per distinct failing IP for the process lifetime. [VERIFY: backend/server.js:153] [VERIFY: backend/server.js:158]
+
+### D3 🟠 Recording a match and advancing the queue/bracket are not atomic, and concurrent writers overwrite each other
+The match is saved first, then the whole queue or bracket document is PUT. [VERIFY: frontend/src/components/beerpong/PlayTab.js:176-179] [VERIFY: frontend/src/components/beerpong/PlayTab.js:263-266]
+- If the second request fails, the match counts in the standings but the queue/bracket does not advance; re-entering the score records the match twice.
+- Two phones editing the queue at once: each PUTs the document it computed from its own copy, so the later write silently drops the earlier one ("last write wins"). [VERIFY: backend/server.js:648]
+**Fix options:** a server endpoint that records the match and updates the document in one transaction; or optimistic concurrency (send `updated_at`, reject when stale).
+
+### D4 🟠 Deleting a team leaves dangling ids in the queue or tournament
+`deleteTeam` does not touch `app_state`. [VERIFY: backend/server.js:527-543] The queue keeps the id, shown as `…` because `teamById` returns `undefined` [VERIFY: frontend/src/components/beerpong/common.js:43]. If that team is at the table, saving a score fails with "Een van de teams bestaat niet meer" [VERIFY: backend/server.js:628-630] until someone removes it from the queue by hand. A bracket containing it cannot be completed.
+**Fix:** in the same transaction, filter the id out of `queue.order`, and either refuse to delete a team that is in an active tournament or mark it as a walkover.
+
+### D5 🟡 `POST /api/spins` does not validate the wheel
+`wheel_id` and `item` are only checked for truthiness. [VERIFY: backend/server.js:267-270] With FK enforcement on (see 01 §1), an unknown `wheel_id` fails the FK and returns **500** with the raw SQLite message instead of 404. `item` is not checked against the wheel's items, so the leaderboard can be filled with arbitrary labels through the API.
+
+### D6 🟡 Unprotected destructive updates
+See Q6. If the PIN is meant to stop more than accidents, `PUT /api/wheels/:id` with an empty list and `PUT /api/state/*` with `null` need the same gate. CORS is open to every origin unless `CORS_ORIGIN` is set. [VERIFY: backend/server.js:114-115]
+
+### D7 🟡 Weight limit differs between UI and API
+UI maximum ×5, server maximum 10. [VERIFY: frontend/src/components/ItemList.js:3] [VERIFY: backend/server.js:209] Not a bug, but a wheel saved through the API with weight 6-10 resets to 1 on its next tap in the UI (`weight >= MAX_WEIGHT ? 1 : weight + 1`). [VERIFY: frontend/src/components/ItemList.js:46]
+
+### D8 🟡 Elimination mode and duplicate labels
+Removal is by label, so two identical items leave the wheel together after one win. [VERIFY: frontend/src/components/WheelPage.js:60] [VERIFY: frontend/src/components/WheelPage.js:310]
+
+### D9 🟡 Pending wheel delete on unmount can fail silently
+When the page unmounts inside the 6 s undo window, the delete is sent with `.catch(() => {})`. [VERIFY: frontend/src/components/WheelPage.js:120-130] If that request fails (e.g. the stored PIN went stale), the wheel was hidden but never deleted and reappears on the next load, with no message.
+
+### D10 🟡 Stale comment in `.gitignore`
+The comment says `wheels.db` "is still tracked from earlier commits" [VERIFY: .gitignore:10-12], but `git ls-files backend` lists only `check_db.js`, `package.json`, `server.js` and `test/api.test.js`: it is no longer tracked. Also note `CLAUDE.md` is ignored here. [VERIFY: .gitignore:2]
+
+### D11 🟡 Runtime images on an end-of-life Node
+Both images use `node:18-alpine`. [VERIFY: Dockerfile.backend:1] [VERIFY: Dockerfile.frontend:1] [VERIFY: Dockerfile.frontend:13] Node 18 reached end of life in April 2025; move to an active LTS (then rebuild `better-sqlite3`).
+
+### D12 🟡 `check_db.js` ignores `DB_PATH`
+It always opens `backend/wheels.db`. [VERIFY: backend/check_db.js:3] With a custom `DB_PATH` it inspects (or creates) the wrong file.
+
+### D13 🟡 Double replay per beerpong refresh
+`/api/players` and `/api/teams` each run `computeStats()`, so one refresh replays all matches twice. [VERIFY: backend/server.js:382] [VERIFY: backend/server.js:486] [VERIFY: frontend/src/components/BeerpongScoreboard.js:30-31] Fine at current scale; a combined `/api/stats` endpoint would halve the work.
+
+## Part C: Pitfalls for contributors
+
+| Pitfall | Why | Evidence |
+|---------|-----|----------|
+| Changing an API shape and only fixing the backend | the component tests run against `testServer.js`, a hand-written copy of the API | [VERIFY: frontend/src/testServer.js:1-3] |
+| Parsing DB timestamps with `new Date(x)` | SQLite gives UTC without a zone; use `parseDbDate` | [VERIFY: frontend/src/utils.js:4-6] |
+| Adding a column to `CREATE TABLE` only | existing DBs need an `addColumn(...)` line too | [VERIFY: backend/server.js:84-91] |
+| Passing a fresh `onSpinningChange` function each render | the wheel's cleanup effect cancels the running spin | 03 §8 · [VERIFY: frontend/src/components/SpinWheel.js:249-254] |
+| Writing `players.wins` / `teams.wins` | unused; stats are derived | [VERIFY: backend/server.js:304-305] |
+| Expecting `REACT_APP_API_URL` to work on a public host | it is ignored unless the page host is localhost | [VERIFY: frontend/src/api.js:5-10] |
 
 ## Verification checklist
-- [x] Every defect cites the code that causes it
-- [x] Defect #1 reproduced; #6 measured; the others traced by reading the code
-- [x] Q2 states only what the code and commit history show, with no guessed motive
+
+- [x] D1 confirmed against `git ls-files` (no `Dockerfile`).
+- [x] D2 confirmed: `grep "app.set\|trust proxy\|X-Forwarded"` over `server.js` and `nginx.conf` finds nothing.
+- [x] D10 confirmed against `git ls-files backend`.
+- [x] No defect is stated without a cited line.
