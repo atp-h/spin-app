@@ -1,99 +1,176 @@
-# 02 — Data Flow
+# 02 · Data Flow (数据流分析)
 
-Every frontend → backend interaction, traced through the code.
+Commit `4468d20`. Each flow follows the actual call path from UI event → `api.js` → route → SQLite → response → state update.
 
-## 1. App boot
-
-```
-index.js render <App/> (StrictMode)
-  └─ useEffect([]) → fetchWheels()
-       GET /api/wheels ──▶ SELECT * FROM wheels ORDER BY created_at DESC; JSON.parse(items)
-       ◀── wheel[]
-       setWheels; if first load: setCurrentWheel(w[0]), setWheelName(w[0].name),
-                                  fetchScoreboard(w[0].id)
-  └─ useEffect([currentWheel]) → fetchScoreboard(currentWheel.id)
-       Promise.all(GET /history, GET /leaderboard) → setHistory, setLeaderboard
-```
-[VERIFY: frontend/src/App.js:29-31] [VERIFY: frontend/src/App.js:53-67] [VERIFY: frontend/src/App.js:47-51] [VERIFY: frontend/src/App.js:33-45]
-
-On first load the scoreboard is fetched twice: once directly in `fetchWheels` (line 62) and once by the `currentWheel` effect after `setCurrentWheel`. [VERIFY: frontend/src/App.js:62] [VERIFY: frontend/src/App.js:47-51] In development, StrictMode runs the mount effects a second time on top of that.
-
-## 2. Wheel lifecycle
-
-| User action | Frontend | HTTP | Backend SQL |
-|-------------|----------|------|-------------|
-| Create | `handleCreateWheel` sends `items: []`, prepends the result, selects it [VERIFY: frontend/src/App.js:69-84] | `POST /api/wheels` | `INSERT INTO wheels` [VERIFY: backend/server.js:116-117] |
-| Select | `selectWheel` (local only, no fetch of the wheel itself) [VERIFY: frontend/src/App.js:152-157] | history + leaderboard via effect | SELECTs |
-| Add/edit/remove item | builds a new array, then `handleUpdateWheel` [VERIFY: frontend/src/App.js:117-135] | `POST /api/wheels/:id/update` with the **full** array | `UPDATE wheels SET name, items` [VERIFY: backend/server.js:147-148] |
-| Delete | `confirm()`, POST, filter local list, select next [VERIFY: frontend/src/App.js:98-115] | `POST /api/wheels/:id/delete` | `DELETE FROM wheels` (+ cascade spins) [VERIFY: backend/server.js:173-174] |
-
-Item edits always overwrite the whole array. Two browsers editing the same wheel are last-writer-wins.
-
-`handleUpdateWheel` replaces `currentWheel` with `res.data`. That object is a **new reference** (it has no `created_at`), so the `[currentWheel]` effect fires and **re-fetches history and leaderboard after every item edit**. [VERIFY: frontend/src/App.js:89-92] [VERIFY: frontend/src/App.js:47-51]
-
-## 3. Spin
+## 1. Request plumbing
 
 ```
-canvas click/touchend ─▶ spin()
-   winnerIndex = floor(random·n)                 (chosen BEFORE animating)
-   rAF loop: setRotation(eased angle) ×~540 frames (9 s @60 Hz)
-   at progress = 1: onSpinEnd(items[winnerIndex])
-        ▼
-App.handleSpinResult(result)
-   setSelectedResult(result)  → "Winner!" modal
-   POST /api/spins {wheel_id, item: result} ─▶ INSERT INTO spins
-   fetchScoreboard(id) → refresh history/leaderboard
+component ──api.get/post/put──▶ axios(API_BASE_URL + url, { headers: { X-App-Pin } })
 ```
-[VERIFY: frontend/src/components/SpinWheel.js:117-161] [VERIFY: frontend/src/App.js:137-150] [VERIFY: backend/server.js:185-197]
+- `API_BASE_URL` is `''` (relative) on any host other than `localhost`/`127.0.0.1`. On localhost it is `REACT_APP_API_URL`, or `http://localhost:5000` when that is unset. [VERIFY: frontend/src/api.js:3-10]
+- The stored PIN goes on every request, not only on protected ones. [VERIFY: frontend/src/api.js:33-40]
+- There is no `api.delete`: the frontend uses the POST `/delete` aliases. [VERIFY: frontend/src/api.js:36-40] [VERIFY: frontend/src/components/beerpong/HistoryTab.js:37]
 
-Only the item **text** is sent. The server checks that `wheel_id` and `item` are present but not that `item` belongs to the wheel. [VERIFY: backend/server.js:188-190]
+## 2. Live updates (multi-device sync)
 
-## 4. Beerpong flows
-
-### 4.1 Load
-`fetchData` → `Promise.all(GET players, GET teams, GET matches)` on mount, and again after every mutation. [VERIFY: frontend/src/components/BeerpongScoreboard.js:26-43]
-
-### 4.2 Player actions
-| Action | Request | Notes |
-|--------|---------|-------|
-| Add | `POST /api/players {name}` then `fetchData` | name sent untrimmed; only `.trim()` emptiness is checked [VERIFY: frontend/src/components/BeerpongScoreboard.js:45-54] |
-| Toggle presence | optimistic local update, then `POST …/toggle-presence {is_present}`; on error `fetchData` | [VERIFY: frontend/src/components/BeerpongScoreboard.js:56-65] [VERIFY: backend/server.js:260-269] |
-| Delete | `POST /api/players/:id/delete` | cascades `team_players` [VERIFY: frontend/src/components/BeerpongScoreboard.js:67-76] |
-
-### 4.3 Manual match entry (History sub-tab)
 ```
-matchData {team_a_id:'3', team_b_id:'5', score_a, score_b}
-  └─ handleRecordMatch()
-       guard: both set and different
-       winner_id = score_a > score_b ? team_a_id : team_b_id
-       POST /api/matches {...data, winner_id}
-         └─ transaction:
-              INSERT INTO matches
-              UPDATE teams   SET wins=wins+1 WHERE id=winner_id
-              UPDATE players SET wins=wins+1 WHERE id IN (team_players of winner)
-       reset form, fetchData(), switch to 'matches' sub-tab
+ device A: POST /api/matches ──▶ server: res 'finish', status<400 ──▶ dataVersion++
+ device B: every 4 s (if visible) GET /api/version ──▶ value changed?
+              └─ yes ─▶ setVersion(v) ─▶ AppContext.version changes
+                         └─ useOnRemoteChange(version, effect) ─▶ refetch
 ```
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:133-155] [VERIFY: backend/server.js:370-394]
+| Step | Evidence |
+|------|----------|
+| Counter starts at `Date.now()`, so a restarted server never repeats an old value | [VERIFY: backend/server.js:119] |
+| Bump after a successful non-GET response | [VERIFY: backend/server.js:120-127] |
+| Poll every `POLL_MS = 4000`, skipped while hidden, also checked on `visibilitychange` | [VERIFY: frontend/src/hooks.js:4] [VERIFY: frontend/src/hooks.js:13-29] |
+| First answer is only a baseline (no refetch on mount) | [VERIFY: frontend/src/hooks.js:19-21] |
+| `useOnRemoteChange` skips `null` and keeps the latest callback in a ref | [VERIFY: frontend/src/hooks.js:41-47] |
+| WheelPage ignores changes while a spin is running | [VERIFY: frontend/src/components/WheelPage.js:103-108] |
+| Beerpong reloads everything | [VERIFY: frontend/src/components/BeerpongScoreboard.js:56] |
 
-### 4.4 Matchmaker
+The device that made the change also sees the bump on its next poll and refetches what it already updated: harmless duplicate work.
+
+## 3. Spin flow
+
 ```
-choose 4 present players (manual <select>s or shuffleSelected)
-  └─ handleMatchmakerSubmit()
-       validate 2+2 and 4 distinct ids
-       fresh GET players + GET teams
-       teamAId = findOrCreateTeam(pIdsA)  ── name lookup in list, else POST /api/teams
-       teamBId = findOrCreateTeam(pIdsB)
-       GET teams again; mmResult = {teamAId, teamBId, 0, 0}
-  └─ (score entry UI)  handleMmSave() → handleRecordMatch({...}) → §4.3
+click canvas / SPIN hub
+  └─ SpinWheel.spin(): pickWeighted → target angle → rAF animation (see 03)
+       └─ on finish: onSpinEnd(label, color)
+            └─ WheelPage.handleSpinResult
+                 ├─ setSelectedResult(...)  → result modal + confetti
+                 ├─ POST /api/spins {wheel_id, item}  → INSERT spins
+                 └─ fetchScoreboard → GET history + leaderboard
+close modal (elimination on) → elimination[wheelId].removed += label  (localStorage)
 ```
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:157-204] [VERIFY: frontend/src/components/BeerpongScoreboard.js:206-213] [VERIFY: frontend/src/components/BeerpongScoreboard.js:100-131]
+[VERIFY: frontend/src/components/SpinWheel.js:277-337] [VERIFY: frontend/src/components/WheelPage.js:296-314] [VERIFY: backend/server.js:265-277]
 
-### 4.5 Match delete
-`POST /api/matches/:id/delete`. In a transaction: read the match, then `MAX(0, wins-1)` on the winner team and on its **current** `team_players`, then delete the match row. [VERIFY: backend/server.js:449-477]
+The client picks the winner; the server stores whatever label it is sent and never checks it against the wheel's items. [VERIFY: backend/server.js:267-272]
 
-### 4.6 Team delete
-`POST /api/teams/:id/delete` → `DELETE FROM teams`. This fails with an FK error for any team that has played a match (see 01 §1.6). The frontend then shows `alert('Fout bij verwijderen team: ' + error.message)`, i.e. "Request failed with status code 500". [VERIFY: backend/server.js:407-416] [VERIFY: frontend/src/components/BeerpongScoreboard.js:78-87]
+## 4. Wheel editing
+
+| Action | Path | Evidence |
+|--------|------|----------|
+| Edit items | optimistic `setWheels`, then POST `/update` with the full list; on error toast + refetch | [VERIFY: frontend/src/components/WheelPage.js:173-183] |
+| Create | POST `/api/wheels` `{name, items: []}`, select it, open the editor | [VERIFY: frontend/src/components/WheelPage.js:185-199] |
+| Duplicate | POST with `"<name> (kopie)"` and the same items | [VERIFY: frontend/src/components/WheelPage.js:201-210] |
+| Fill from players | GET `/api/players`, keep `is_present`, label `"<emoji> <name>"`, save, clear elimination | [VERIFY: frontend/src/components/WheelPage.js:280-294] |
+
+### 4.1 Delete with undo
+
+```
+handleDelete
+  ├─ ensurePin()  (may open the PIN prompt)
+  ├─ flush any earlier pending delete immediately
+  ├─ hide wheel locally, select next
+  ├─ timer(6 s) ─▶ withPin(POST /delete)  ─ cancelled PIN / error ─▶ restore()
+  └─ toast "verwijderd" with "Ongedaan maken" ─▶ clearTimeout + restore()
+unmount during window ─▶ POST /delete immediately (fire-and-forget)
+```
+[VERIFY: frontend/src/components/WheelPage.js:212-258] [VERIFY: frontend/src/components/WheelPage.js:120-130]
+While a delete is pending, `fetchWheels` filters that id out, so a live refresh does not bring it back. [VERIFY: frontend/src/components/WheelPage.js:67-69]
+
+## 5. PIN gate
+
+```
+protected UI action ─▶ withPin(action)
+   ensurePin(): no PIN configured or PIN stored? ─▶ go
+                otherwise ─▶ PinPrompt ─▶ POST /api/auth/check (header = typed PIN)
+                                           ok ─▶ store in localStorage, resolve true
+   action() ─▶ 401 with pin_required ─▶ clear stored PIN, ask once more, retry once
+```
+| Step | Evidence |
+|------|----------|
+| `pinRequired` comes from GET `/api/auth` on mount | [VERIFY: frontend/src/App.js:30-34] |
+| Prompt resolver kept in state, resolved by `PinPrompt.onDone` | [VERIFY: frontend/src/App.js:45] [VERIFY: frontend/src/App.js:148-150] |
+| `ensurePin` / `withPin` | [VERIFY: frontend/src/App.js:47-68] |
+| Prompt validates against the server before storing | [VERIFY: frontend/src/components/PinPrompt.js:12-26] |
+| Server side: `checkPin` / `requirePin` | [VERIFY: backend/server.js:144-166] |
+
+A 429 (lockout) has `pin_required` but is not 401, so `withPin` re-throws it and the caller shows the error toast. [VERIFY: frontend/src/App.js:60] [VERIFY: backend/server.js:149]
+
+## 6. Beerpong flows
+
+### 6.1 Load
+
+Six parallel GETs (`players`, `teams`, `matches`, `sessions`, `state/queue`, `state/tournament`) into one `data` object. [VERIFY: frontend/src/components/BeerpongScoreboard.js:27-50]
+`players` and `teams` each run `computeStats()` separately, so one load replays the whole match history twice. [VERIFY: backend/server.js:382] [VERIFY: backend/server.js:486]
+
+### 6.2 Team identity: `ensureTeam`
+
+```
+playerIds ─▶ look up players ─▶ name = sorted names joined " & "
+          ─▶ POST /api/teams { name, player_ids: sorted }
+               server: find team by name, or INSERT
+                       DELETE team_players for it; INSERT each player
+               ─▶ team row with stats
+```
+[VERIFY: frontend/src/components/BeerpongScoreboard.js:58-67] [VERIFY: frontend/src/components/beerpong/logic.js:34-35] [VERIFY: backend/server.js:492-523]
+
+### 6.3 Record a match
+
+```
+recordMatch(a, b, sA, sB)
+  ├─ client check: a≠b, scoreProblem(sA,sB)        (logic.js)
+  ├─ POST /api/matches
+  │    server: numbers, a≠b, integers ≥ 0, no tie
+  │            winner = sA > sB ? a : b ; session_id = current session
+  │            INSERT  → { id, winner_id }
+  └─ await refresh()  → standings recomputed server-side
+```
+[VERIFY: frontend/src/components/BeerpongScoreboard.js:69-84] [VERIFY: frontend/src/components/beerpong/logic.js:6-12] [VERIFY: backend/server.js:602-633]
+
+All three play modes call `recordMatch`: quick match [VERIFY: frontend/src/components/beerpong/PlayTab.js:58-66], queue [VERIFY: frontend/src/components/beerpong/PlayTab.js:174-182], tournament [VERIFY: frontend/src/components/beerpong/PlayTab.js:261-267]. So does manual entry in History. [VERIFY: frontend/src/components/beerpong/HistoryTab.js:24-32]
+
+### 6.4 Shared documents (queue / tournament)
+
+```
+saveState(key, value): setData optimistic ─▶ PUT /api/state/:key {value}
+                        server: value null → DELETE row, else UPSERT JSON
+                        error ─▶ toast + refresh()
+```
+[VERIFY: frontend/src/components/BeerpongScoreboard.js:86-95] [VERIFY: backend/server.js:661-680]
+Whole-document writes, "last write wins". [VERIFY: backend/server.js:648]
+
+Queue: after a match the client computes `queueAfterMatch` and saves the whole queue. [VERIFY: frontend/src/components/beerpong/PlayTab.js:178-179]
+Tournament: after a match the client computes `recordBracketResult` and saves the bracket. [VERIFY: frontend/src/components/beerpong/PlayTab.js:266]
+Match insert and document save are two separate requests. If the second fails, the match is stored but the queue or bracket does not move (see 06 §D5).
+
+### 6.5 New evening
+
+PlayersTab → confirm → `withPin(POST /api/sessions)` → in one transaction: insert session `"Avond N+1"` (or given name), set all players absent, delete `queue` and `tournament`. [VERIFY: frontend/src/components/beerpong/PlayersTab.js:67-76] [VERIFY: backend/server.js:561-579]
+"Tonight" stats then start from zero because they compare against the newest session id. [VERIFY: backend/server.js:316] [VERIFY: backend/server.js:341]
+
+### 6.6 Presence toggle
+
+Optimistic `localPresence[id]` override, then POST, `refresh()`, and the override is dropped in `finally`. [VERIFY: frontend/src/components/beerpong/PlayersTab.js:30-44]
+
+## 7. Deletion side effects (server)
+
+| Delete | Effect | Evidence |
+|--------|--------|----------|
+| wheel | spins cascade | [VERIFY: backend/server.js:30] |
+| player | `team_players` links cascade; teams and matches stay, so the player's history disappears from player stats | [VERIFY: backend/server.js:53] [VERIFY: backend/server.js:469-478] |
+| team | deletes every match where it is A, B or winner, then the team (one transaction) | [VERIFY: backend/server.js:527-543] |
+| match | single row | [VERIFY: backend/server.js:635-643] |
+
+## 8. Service worker (offline shell)
+
+| Request | Strategy | Evidence |
+|---------|----------|----------|
+| non-GET, cross-origin, `/api/*` | not intercepted | [VERIFY: frontend/public/service-worker.js:24] |
+| navigation | network first; copy saved as `/`; offline → cached `/` | [VERIFY: frontend/public/service-worker.js:26-36] |
+| `/static/*`, `*.png`, `*.json` | cache first, cache on OK | [VERIFY: frontend/public/service-worker.js:39-49] |
+| install / activate | precache shell, `skipWaiting`, drop other cache names, `clients.claim` | [VERIFY: frontend/public/service-worker.js:5-19] |
+
+Registered only when `NODE_ENV === 'production'`. [VERIFY: frontend/src/index.js:15-19]
+
+## 9. Backups
+
+On start (unless `BACKUPS=off`) and every 24 h: `db.backup()` to `backups/wheels-<ISO stamp>.db`. The files are then sorted by name and all but the newest 7 are deleted. [VERIFY: backend/server.js:682-705]
 
 ## Verification checklist
-- [x] Each arrow corresponds to an axios call site and a route handler
-- [x] Effect-trigger claims traced to dependency arrays
+
+- [x] Each arrow above maps to a cited call site.
+- [x] Server effects quoted from the SQL in the route handlers.
+- [x] Effects that span two requests (match + document save) marked as such.

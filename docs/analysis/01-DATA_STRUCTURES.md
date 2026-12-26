@@ -1,148 +1,159 @@
-# 01 — Data Structures
+# 01 · Data Structures (数据结构详解)
+
+Commit `4468d20`. Four layers: SQLite schema, API payloads, shared JSON documents, client-side state.
 
 ## 1. SQLite schema
 
-Six tables are created at every server start with `CREATE TABLE IF NOT EXISTS`, in two `db.exec` blocks that a migration step separates. [VERIFY: backend/server.js:11-34] [VERIFY: backend/server.js:36-41] [VERIFY: backend/server.js:43-77]
+Created with `CREATE TABLE IF NOT EXISTS` at every start. [VERIFY: backend/server.js:17-82]
 
 ```
-  ┌──────────────┐ 1      * ┌──────────────┐
-  │ wheels       │──────────│ spins        │
-  │ id PK        │ CASCADE  │ id PK        │
-  │ name         │          │ wheel_id FK  │
-  │ items (JSON) │          │ item  (text) │
-  │ created_at   │          │ created_at   │
-  └──────────────┘          └──────────────┘
-
-  ┌──────────────┐ 1   * ┌──────────────┐ *   1 ┌──────────────┐
-  │ players      │───────│ team_players │───────│ teams        │
-  │ id PK        │CASCADE│ team_id  PK  │CASCADE│ id PK        │
-  │ name UNIQUE  │       │ player_id PK │       │ name UNIQUE  │
-  │ wins         │       └──────────────┘       │ wins         │
-  │ is_present   │                              │ created_at   │
-  │ updated_at   │                              └──────┬───────┘
-  └──────────────┘                                     │ 1
-                                                       │   (no ON DELETE action
-                              ┌──────────────┐  *      │    → RESTRICT-like)
-                              │ matches      │─────────┘
-                              │ id PK        │  team_a_id, team_b_id,
-                              │ team_a_id FK │  winner_id all → teams.id
-                              │ team_b_id FK │
-                              │ score_a/b    │
-                              │ winner_id FK │
-                              │ created_at   │
-                              └──────────────┘
+ wheels 1───* spins                 sessions 1───* matches
+  id PK          id PK               id PK             id PK
+  name           wheel_id FK→wheels  name              team_a_id FK→teams
+  items (JSON)   item (text)         started_at        team_b_id FK→teams
+  created_at     created_at                            score_a, score_b
+                 ON DELETE CASCADE                     winner_id FK→teams
+                                                       session_id (no FK, added by migration)
+ players *───* teams  via team_players                 created_at
+  id PK            id PK          team_id  FK CASCADE
+  name UNIQUE      name UNIQUE    player_id FK CASCADE   app_state
+  wins (legacy)    wins (legacy)  PK(team_id,player_id)   key PK ('queue'|'tournament')
+  is_present       created_at                             value (JSON text)
+  emoji (migr.)                                           updated_at
+  updated_at
 ```
 
-### 1.1 `wheels`
-| Column | Type | Notes | Evidence |
-|--------|------|-------|----------|
-| `id` | INTEGER PK AUTOINCREMENT | | [VERIFY: backend/server.js:13] |
-| `name` | TEXT NOT NULL | not unique | [VERIFY: backend/server.js:14] |
-| `items` | TEXT NOT NULL | JSON-encoded string array; `JSON.stringify` on write, `JSON.parse` on read | [VERIFY: backend/server.js:15] [VERIFY: backend/server.js:117] [VERIFY: backend/server.js:87] |
-| `created_at` | DATETIME default now | sort key for the wheel list (DESC) | [VERIFY: backend/server.js:16] [VERIFY: backend/server.js:84] |
+| Table | Notes | Evidence |
+|-------|-------|----------|
+| `wheels` | `items` is a JSON string, parsed on read | [VERIFY: backend/server.js:18-23] [VERIFY: backend/server.js:180-183] |
+| `spins` | FK to wheels, `ON DELETE CASCADE` | [VERIFY: backend/server.js:25-31] |
+| `players` | `name` UNIQUE; `wins` unused (see below) | [VERIFY: backend/server.js:33-39] |
+| `teams` | `name` UNIQUE; `wins` unused | [VERIFY: backend/server.js:41-46] |
+| `team_players` | composite PK, both FKs cascade | [VERIFY: backend/server.js:48-54] |
+| `matches` | three FKs to teams, **no** cascade | [VERIFY: backend/server.js:56-67] |
+| `sessions` | "an evening (or season)" | [VERIFY: backend/server.js:69-74] |
+| `app_state` | small shared JSON documents | [VERIFY: backend/server.js:76-81] |
 
-The items are a denormalized array with no per-item ID. An item's identity is its array index in the UI and its text in `spins`.
+**Legacy columns.** The code comment states `players.wins` / `teams.wins` are unused; no statement in `server.js` writes them. [VERIFY: backend/server.js:304-305]
 
-### 1.2 `spins`
-| Column | Type | Notes | Evidence |
-|--------|------|-------|----------|
-| `wheel_id` | INTEGER NOT NULL FK → wheels ON DELETE CASCADE | indexed | [VERIFY: backend/server.js:21] [VERIFY: backend/server.js:24] [VERIFY: backend/server.js:73] |
-| `item` | TEXT NOT NULL | copy of the winning item's text, not a reference | [VERIFY: backend/server.js:22] |
+**Foreign keys.** Cascades and the `FOREIGN KEY constraint failed` handlers depend on FK enforcement being on. `server.js` never runs `PRAGMA foreign_keys`; it relies on the driver default. The previous analysis (at `fcf032a`) checked `better-sqlite3@9.2.2`, which compiles SQLite with `SQLITE_DEFAULT_FOREIGN_KEYS=1`. This could not be re-checked here because `node_modules` is absent. The code that depends on it: [VERIFY: backend/server.js:518-520] [VERIFY: backend/server.js:525-526] [VERIFY: backend/server.js:628-630]
 
-The leaderboard groups by this text. [VERIFY: backend/server.js:210-216]
+### 1.1 Migrations
 
-### 1.3 `players`
-| Column | Type | Notes | Evidence |
-|--------|------|-------|----------|
-| `name` | TEXT NOT NULL UNIQUE | duplicate insert → 400 "Player already exists" | [VERIFY: backend/server.js:29] [VERIFY: backend/server.js:241-243] |
-| `wins` | INTEGER default 0 | denormalized counter | [VERIFY: backend/server.js:30] |
-| `is_present` | INTEGER default 1 | 0/1 flag; also added by `ALTER TABLE` for older DBs | [VERIFY: backend/server.js:31] [VERIFY: backend/server.js:37-41] |
-| `updated_at` | DATETIME | only touched by `/players/:id/win` | [VERIFY: backend/server.js:250] |
+`addColumn(table, column, definition)` reads `PRAGMA table_info` and runs `ALTER TABLE … ADD COLUMN` only when the column is missing. [VERIFY: backend/server.js:85-88]
 
-The migration runs `ALTER TABLE … ADD COLUMN` on every start and swallows *any* error (`catch (e) {}`), not only "duplicate column". [VERIFY: backend/server.js:37-41] The committed `wheels.db` shows the column appended after `updated_at`, which confirms the migration ran on that file.
+| Column | Evidence |
+|--------|----------|
+| `players.is_present INTEGER DEFAULT 1` (also in CREATE, so a no-op on new DBs) | [VERIFY: backend/server.js:89] |
+| `players.emoji TEXT` | [VERIFY: backend/server.js:90] |
+| `matches.session_id INTEGER` | [VERIFY: backend/server.js:91] |
 
-### 1.4 `teams` and `team_players`
-| Column | Notes | Evidence |
-|--------|-------|----------|
-| `teams.name` UNIQUE | Natural key. The frontend builds it as sorted player names joined with `' & '` | [VERIFY: backend/server.js:46] [VERIFY: frontend/src/components/BeerpongScoreboard.js:102-112] |
-| `teams.wins` | denormalized counter | [VERIFY: backend/server.js:47] |
-| `team_players` PK `(team_id, player_id)` | both FKs `ON DELETE CASCADE` | [VERIFY: backend/server.js:51-57] |
+Indexes on `spins.wheel_id`, `matches.winner_id`, `matches.session_id`, and both `team_players` columns. [VERIFY: backend/server.js:93-100]
 
-The schema does not enforce team size. The "duo" constraint exists only in the matchmaker UI. [VERIFY: frontend/src/components/BeerpongScoreboard.js:161-164]
+**Bootstrap session.** If `sessions` is empty, one transaction inserts `'Avond 1'` with `started_at = MIN(matches.created_at)` (or now) and assigns every match without `session_id` to it. [VERIFY: backend/server.js:102-110]
 
-### 1.5 `matches`
-| Column | Notes | Evidence |
-|--------|-------|----------|
-| `team_a_id`, `team_b_id`, `winner_id` | FK → teams with **no ON DELETE clause** | [VERIFY: backend/server.js:61-69] |
-| `score_a`, `score_b` | nullable INTEGER, no server-side validation | [VERIFY: backend/server.js:63-64] [VERIFY: backend/server.js:371-375] |
+**Current session** = highest `id`. [VERIFY: backend/server.js:112]
 
-### 1.6 Foreign-key enforcement (important)
+## 2. Wheel items (polymorphic)
 
-`server.js` never runs `PRAGMA foreign_keys`. However, `better-sqlite3` is compiled with `SQLITE_DEFAULT_FOREIGN_KEYS=1` (checked in the published `better-sqlite3@9.2.2` tarball, `deps/defines.gypi:14`), so enforcement is **on**. Consequences:
+```
+item := "label"                       // weight 1
+      | { label: string, weight: int } // server accepts 1..10
+```
 
-| Action | Result |
-|--------|--------|
-| Delete wheel | its `spins` are cascaded away |
-| Delete player | their `team_players` rows are cascaded away; the team row survives with fewer members |
-| Delete team with **no** matches | succeeds; `team_players` cascaded |
-| Delete team that appears in **any** match | **fails**: `FOREIGN KEY constraint failed` → HTTP 500 (reproduced) |
-| Insert match with non-existent team id | fails with FK error → HTTP 500 |
+- Server validation: non-empty string, or object with a non-empty `label` and an integer `weight` in [1,10]. An empty array is valid. [VERIFY: backend/server.js:205-210]
+- Client normalises to slices `{ label, weight }` (`weight || 1`). [VERIFY: frontend/src/components/SpinWheel.js:22-24]
+- Client writes weight-1 items back as plain strings "to keep older data compatible". [VERIFY: frontend/src/components/WheelPage.js:30-31]
+- The UI cycles weight 1→5→1 (`MAX_WEIGHT = 5`), below the server's limit of 10. [VERIFY: frontend/src/components/ItemList.js:3] [VERIFY: frontend/src/components/ItemList.js:44-47]
 
-As a result, the `COALESCE(ta.name, 'Verwijderd Team')` fallbacks in `GET /api/matches` cannot trigger through the API. [VERIFY: backend/server.js:354-356]
+## 3. API payloads (derived records)
 
-### 1.7 Indexes
-[VERIFY: backend/server.js:72-76] `spins(wheel_id)`, `matches(winner_id)`, `team_players(team_id)`, `team_players(player_id)`.
+### 3.1 Stat block (players and teams)
 
-## 2. API payload shapes
+`computeStats()` gives every player and team this block: [VERIFY: backend/server.js:321]
 
-| Endpoint | Response element | Evidence |
-|----------|------------------|----------|
-| `GET /api/wheels` | `{id, name, items: string[], created_at}` | [VERIFY: backend/server.js:84-89] |
-| `POST /api/wheels`, `/update` | `{id, name, items}` (no `created_at`) | [VERIFY: backend/server.js:118] [VERIFY: backend/server.js:152] |
-| `GET /api/wheels/:id/history` | spins rows, newest first, **max 20** | [VERIFY: backend/server.js:201] |
-| `GET /api/wheels/:id/leaderboard` | `{item, wins}` sorted by wins DESC | [VERIFY: backend/server.js:210-216] |
-| `GET /api/players` | rows sorted `wins DESC, name ASC` | [VERIFY: backend/server.js:226] |
-| `GET /api/teams` | team row + `members` = `GROUP_CONCAT(p.name, ' & ')` | [VERIFY: backend/server.js:295-302] |
-| `GET /api/matches` | match row + `team_a_name`, `team_b_name`, `winner_name`, newest first, **max 100** | [VERIFY: backend/server.js:352-363] |
+```
+{ wins, played, tonight_wins, tonight_played, rating, streak }
+  rating: Elo, starts 1000, rounded on output            [VERIFY: backend/server.js:306] [VERIFY: backend/server.js:365]
+  streak: +n = n wins in a row, -n = n losses in a row   [VERIFY: backend/server.js:332-333]
+  tonight_*: counts only matches whose session_id = current session  [VERIFY: backend/server.js:341]
+```
 
-`members` is built by `GROUP_CONCAT` without an `ORDER BY`. SQLite does not guarantee concatenation order, so `members` may list names in a different order than `name`.
+- Player row = `{ id, name, emoji, is_present, updated_at, …stat block }`. [VERIFY: backend/server.js:312] [VERIFY: backend/server.js:370]
+- Team row = `{ id, name, created_at, members: "A & B" | null, player_ids: [..], …stat block }`. [VERIFY: backend/server.js:371-376]
+- Both lists are sorted by rating, then wins, then name. [VERIFY: backend/server.js:366]
 
-## 3. Frontend state
+### 3.2 Other responses
 
-### 3.1 `App` [VERIFY: frontend/src/App.js:19-27]
-| State | Type | Role |
-|-------|------|------|
-| `wheels` | wheel[] | sidebar list |
-| `currentWheel` | wheel \| null | selected wheel; drives `SpinWheel`, `ItemList`, scoreboard fetch |
-| `selectedResult` | string \| null | winner modal content |
-| `wheelName` | string | value of the sidebar "New wheel name..." input; also set to the selected wheel's name [VERIFY: frontend/src/App.js:154] |
-| `newItem` | string | ItemList add-input (lifted state) |
-| `editingWheel` | id \| null | only hides the "Edit" button; there is no wheel rename UI [VERIFY: frontend/src/App.js:221-225] |
-| `history`, `leaderboard` | arrays | Scoreboard data |
-| `activeTab` | `'wheel' \| 'beerpong' \| 'manual'` | tab router |
+| Endpoint | Shape | Evidence |
+|----------|-------|----------|
+| `/api/players/:id/stats` | `{ player, partners: [{id,name,emoji,played,wins}], opponents: [...] }`; `wins` = wins **of the requested player** in those games | [VERIFY: backend/server.js:404-424] |
+| `/api/matches` | match row + `team_a_name`, `team_b_name`, `winner_name` (`'Verwijderd Team'` / `'Onbekend'` fallbacks) | [VERIFY: backend/server.js:584-595] |
+| `/api/sessions` | session row + `matches` count | [VERIFY: backend/server.js:551-554] |
+| `/api/wheels/:id/leaderboard` | `[{ item, wins }]` | [VERIFY: backend/server.js:290-296] |
+| `/api/state/:key` | `{ value: <JSON or null> }` | [VERIFY: backend/server.js:655] |
+| error | `{ error }`, PIN errors add `pin_required: true` | [VERIFY: backend/server.js:149] [VERIFY: backend/server.js:160] |
 
-### 3.2 `SpinWheel` [VERIFY: frontend/src/components/SpinWheel.js:10-25]
-| State/ref | Role |
-|-----------|------|
-| `rotation` (state, degrees) | updated every animation frame → re-render → canvas redraw |
-| `rotationRef` | rotation at the end of the last spin; starting point of the next spin |
-| `isSpinning` | spin guard + cursor style |
-| `size` | canvas CSS size from `getSize()` breakpoints (≤480: w-40; ≤768: min(w-60, 320); else 380) [VERIFY: frontend/src/components/SpinWheel.js:17-23] |
-| `containerRef`, `isMobile` | `containerRef` is attached but never read; `isMobile` is only in the effect deps [VERIFY: frontend/src/components/SpinWheel.js:115] [VERIFY: frontend/src/components/SpinWheel.js:169] |
+## 4. Shared JSON documents (`app_state`)
 
-### 3.3 `BeerpongScoreboard` [VERIFY: frontend/src/components/BeerpongScoreboard.js:5-24]
-| State | Shape |
-|-------|-------|
-| `players`, `teams`, `matches` | server rows |
-| `subTab` | `'players' \| 'teams' \| 'matches' \| 'matchmaker'` |
-| `matchData` | `{team_a_id, team_b_id, score_a, score_b}`: `<select>` values, so the ids are **strings** |
-| `mmSideA`, `mmSideB` | `{p1, p2}` player ids (string from `<select>`, number from shuffle) |
-| `mmResult` | `null` or `{teamAId, teamBId, scoreA, scoreB}`; non-null switches the matchmaker into score-entry mode |
-| `isSubmitting` | disables buttons during requests |
+Only the keys `queue` and `tournament` are accepted (otherwise 404). [VERIFY: backend/server.js:649] [VERIFY: backend/server.js:652]
 
-String ids are written unchanged into INTEGER columns. SQLite's INTEGER affinity converts `'3'` → `3` (checked: `typeof(winner_id)` = `integer`), so the later `m.winner_id === m.team_a_id` comparison on fetched rows works. [VERIFY: frontend/src/components/BeerpongScoreboard.js:326]
+### 4.1 Winner-stays-on queue
+
+```
+queue = { order: [teamId, ...], streak: number }
+          order[0], order[1] = at the table; order[0] is the holder
+```
+[VERIFY: frontend/src/components/beerpong/logic.js:37-40]
+
+### 4.2 Tournament bracket
+
+```
+bracket = { rounds: [ [ match, ... ], ... ], champion: teamId | null }
+match   = { a, b, winner, score_a, score_b, match_id }
+a / b   = teamId | null (not decided) | BYE (-1)
+```
+[VERIFY: frontend/src/components/beerpong/logic.js:50-53]
+
+`match_id` links a bracket slot to the stored `matches` row. [VERIFY: frontend/src/components/beerpong/logic.js:96-104]
+
+## 5. Client state
+
+### 5.1 App-wide (`AppContext`)
+
+`{ notify, withPin, ensurePin, version, soundOn }`, memoised in `App`. [VERIFY: frontend/src/App.js:81-84]
+The default context value has no `ensurePin`. [VERIFY: frontend/src/hooks.js:50-55]
+
+Toast = `{ id, message, type: 'error'|'success'|'info', action?: { label, onClick } }`. [VERIFY: frontend/src/App.js:38-43]
+
+### 5.2 `WheelPage`
+
+| State | Meaning | Evidence |
+|-------|---------|----------|
+| `wheels`, `currentId` | list and selection; `currentId` starts from `localStorage['spin-last-wheel']` | [VERIFY: frontend/src/components/WheelPage.js:37-39] |
+| `elimination` | `{ [wheelId]: { on, removed: [label] } }`, device-only, in `localStorage['spin-elimination']` | [VERIFY: frontend/src/components/WheelPage.js:51-52] [VERIFY: frontend/src/components/WheelPage.js:110] |
+| `activeSlices` | slices minus removed labels when elimination is on | [VERIFY: frontend/src/components/WheelPage.js:59-62] |
+| `pendingDelete` ref | `{ wheel, timer }` during the 6 s undo window | [VERIFY: frontend/src/components/WheelPage.js:10] [VERIFY: frontend/src/components/WheelPage.js:245] |
+| `selectedResult` | `{ label, color, wheelId, eliminate }` | [VERIFY: frontend/src/components/WheelPage.js:297] |
+
+### 5.3 `SpinWheel`
+
+`rotation` (degrees, unbounded and only ever growing), `rotationRef` (rotation at the end of the last spin), `winnerIndex`, `isSpinning`, `frameRef` (current rAF id or `null`). [VERIFY: frontend/src/components/SpinWheel.js:219-231]
+
+### 5.4 `BeerpongScoreboard`
+
+One `data` object `{ players, teams, matches, sessions, queue, tournament }` loaded by six parallel GETs and spread into every sub-tab with `refresh`, `ensureTeam`, `recordMatch` and `saveState`. [VERIFY: frontend/src/components/BeerpongScoreboard.js:18] [VERIFY: frontend/src/components/BeerpongScoreboard.js:27-44] [VERIFY: frontend/src/components/BeerpongScoreboard.js:97-100]
+
+### 5.5 `localStorage` keys
+
+| Key | Owner | Evidence |
+|-----|-------|----------|
+| `spin-sound` | App | [VERIFY: frontend/src/App.js:13] |
+| `spin-pin` | api.js | [VERIFY: frontend/src/api.js:14] |
+| `spin-last-wheel`, `spin-elimination` | WheelPage | [VERIFY: frontend/src/components/WheelPage.js:11-12] |
 
 ## Verification checklist
-- [x] Schema matches the `CREATE TABLE` text in `server.js`
-- [x] FK default verified against the better-sqlite3 build config and by reproduction
-- [x] Type-affinity claim checked empirically
+
+- [x] Schema copied from the `CREATE TABLE` text, not from docs.
+- [x] Every payload field traced to the `res.json(...)` that emits it.
+- [x] Queue and bracket shapes taken from the comments and constructors in `logic.js`.

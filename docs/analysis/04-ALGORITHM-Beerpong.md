@@ -1,158 +1,190 @@
-# 04 — Algorithm: Beerpong Bookkeeping
+# 04 · Algorithm: Beerpong League (啤酒乒乓算法)
 
-Sources: `backend/server.js` (teams, matches), `frontend/src/components/BeerpongScoreboard.js`
+Commit `4468d20`. Server: `backend/server.js:303-428`. Client: `frontend/src/components/beerpong/logic.js` and `PlayTab.js`.
 
-## 1. Concept
-
-Three things make up the beerpong logic:
-
-1. **Team identity by name.** A duo is identified by the string `sort(names).join(' & ')`, not by its set of player IDs.
-2. **Incremental win counters.** Every match insert or delete adjusts `teams.wins` and `players.wins` in place. Wins are never recomputed from `matches`.
-3. **The matchmaker.** It turns 4 player IDs into 2 team IDs (find-or-create), then hands off to the regular match-recording path.
-
-## 2. Team identity: `findOrCreateTeam`
-
-```js
-const sortedIds = [...playerIds].map(id => parseInt(id)).sort((a, b) => a - b);
-const pNames = currentPlayers.filter(p => sortedIds.includes(parseInt(p.id)))
-                             .map(p => p.name).sort();
-if (pNames.length !== playerIds.length) return null;
-const teamName = pNames.join(' & ');
-const existingTeam = currentTeams.find(t => t.name === teamName);
-if (existingTeam) return existingTeam.id;
-POST /api/teams { name: teamName, player_ids: sortedIds }  → res.data.id
-on error: GET /api/teams, look up by name again
-```
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:100-131]
-
-Properties:
-- **Order-independent.** {Bob, Ann} and {Ann, Bob} both map to `"Ann & Bob"`, because the names are sorted. [VERIFY: frontend/src/components/BeerpongScoreboard.js:105]
-- **Uses default string sort.** `.sort()` with no comparator compares UTF-16 code units, so `"bob"` sorts after `"Zed"`. The order is consistent, which is all identity needs.
-- **Ambiguous names.** A player whose name contains `" & "` could make two different pairs produce the same string. Nothing guards against that.
-- **Missing players.** If either player was deleted between selection and submit, `pNames.length !== playerIds.length` and the function returns `null`. The caller then shows an alert. [VERIFY: frontend/src/components/BeerpongScoreboard.js:107-110] [VERIFY: frontend/src/components/BeerpongScoreboard.js:195-197]
-
-### 2.1 Backend find-or-create (`POST /api/teams`)
-
-In a transaction: if a team with that name exists, **delete all its `team_players` and re-insert** the given IDs. Otherwise insert the team and its links. [VERIFY: backend/server.js:316-339] The Dutch comment says this branch exists to re-link players who were re-created with new IDs. [VERIFY: backend/server.js:322]
-
-**Reachability gap.** The frontend returns early when the name is already in its fresh team list. [VERIFY: frontend/src/components/BeerpongScoreboard.js:115-116] So the re-link branch only runs when that list is out of date, which in practice means never. The scenario it was written for plays out like this:
+## 1. Design: everything derived from `matches`
 
 ```
-1. Team "Ann & Bob" (id 7) exists; team_players = {(7,Ann#1), (7,Bob#2)}
-2. Delete Bob#2      → FK cascade removes (7,Bob#2)
-3. Re-add "Bob"      → Bob#9
-4. Matchmaker Ann+Bob → name "Ann & Bob" found in list → return 7 (no POST)
-5. Win recorded      → UPDATE players … WHERE id IN (team_players of 7) = {Ann#1}
-   Bob#9 never gets team wins; GET /api/teams shows members "Ann"
+matches (chronological) ──replay──▶ per team & per player:
+                                     played, wins, tonight_*, rating (Elo), streak
 ```
+"Everything is derived from the matches table on read, so it can never drift from the match history." [VERIFY: backend/server.js:303-305]
+Consequences:
+- Deleting or inserting any match recomputes every rating that depends on it, with no repair step.
+- Cost is O(M + P + T + L) per call (matches, players, teams, links), paid on every `GET /api/players` and `GET /api/teams`. [VERIFY: backend/server.js:380-386] [VERIFY: backend/server.js:484-490]
 
-## 3. Recording a match
+## 2. `computeStats()` step by step
 
-### 3.1 Winner rule (frontend)
-```js
-const winner_id = score_a > score_b ? team_a_id : team_b_id;
-```
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:142]
+| Step | Code | Evidence |
+|------|------|----------|
+| 1 | load players, teams, links, matches `ORDER BY created_at, id`, current session | [VERIFY: backend/server.js:312-316] |
+| 2 | `membersOf: teamId → [playerId]` | [VERIFY: backend/server.js:318-319] |
+| 3 | a fresh stat block for every player and team, `rating = 1000` | [VERIFY: backend/server.js:321-323] |
+| 4 | for each match: skip it if either team no longer exists | [VERIFY: backend/server.js:336-339] |
+| 5 | team Elo update + `record()` | [VERIFY: backend/server.js:343-349] |
+| 6 | player Elo update over the current members of both teams | [VERIFY: backend/server.js:351-362] |
+| 7 | round ratings, sort by rating → wins → name, attach `members` / `player_ids` | [VERIFY: backend/server.js:365-377] |
 
-| score_a vs score_b | winner |
-|--------------------|--------|
-| a > b | A |
-| a < b | B |
-| a = b | **B** (ties go to B) |
-| either NaN | `NaN > x` is false → **B** |
+Step 4 is defensive only: deleting a team also deletes its matches (§6). [VERIFY: backend/server.js:525-533]
 
-Score inputs use `parseInt(e.target.value)`, so clearing a field gives NaN. [VERIFY: frontend/src/components/BeerpongScoreboard.js:305] [VERIFY: frontend/src/components/BeerpongScoreboard.js:307] `JSON.stringify` turns NaN into `null`, so the score is stored as NULL.
+## 3. Elo rating
 
-### 3.2 Transaction (backend)
-```sql
-INSERT INTO matches (team_a_id, team_b_id, score_a, score_b, winner_id) VALUES (…);
-UPDATE teams   SET wins = wins + 1 WHERE id = :winner;
-UPDATE players SET wins = wins + 1
- WHERE id IN (SELECT player_id FROM team_players WHERE team_id = :winner);
-```
-[VERIFY: backend/server.js:373-386]
-
-`db.transaction` makes the three statements atomic. With FKs enforced, a non-existent team ID makes the INSERT throw, which rolls back the transaction and returns HTTP 500. [VERIFY: backend/server.js:388-393]
-
-The server trusts the client completely. It doesn't check that `winner_id ∈ {team_a_id, team_b_id}`, that A ≠ B, or that scores are present. [VERIFY: backend/server.js:371-375]
-
-### 3.3 Deleting a match (inverse operation)
-```sql
-SELECT * FROM matches WHERE id = :id;            -- 404 if absent
-UPDATE teams   SET wins = MAX(0, wins - 1) WHERE id = :winner;
-UPDATE players SET wins = MAX(0, wins - 1) WHERE id IN (team_players of :winner);
-DELETE FROM matches WHERE id = :id;
-```
-[VERIFY: backend/server.js:449-477]
-
-`MAX(0, …)` clamps at zero, so the counter can't go negative even after it has drifted.
-
-## 4. Counter invariant
-
-The intended invariant is:
+### 3.1 Formulas
 
 ```
-teams.wins[t]   = |{ m ∈ matches : m.winner_id = t }|
-players.wins[p] = |{ m ∈ matches : p ∈ members(m.winner_id) }|
+E_A = 1 / (1 + 10^((R_B − R_A)/400))                   expected score of A
+Δ   = K · (S_A − E_A),   K = 32,  S_A ∈ {0,1}
+R_A ← R_A + Δ ;  R_B ← R_B − Δ                          zero-sum
 ```
+[VERIFY: backend/server.js:306-309] [VERIFY: backend/server.js:344-347]
 
-Insert and delete keep this true only while team membership never changes between the two. It breaks when:
+Since `E_B = 1 − E_A` and `S_B = 1 − S_A`, `K(S_B − E_B) = −Δ`, so updating B with `−Δ` is the standard symmetric Elo update.
 
-| Event | Effect on invariant |
-|-------|---------------------|
-| Player deleted then re-added (§2.1) | the new player ID doesn't receive later team wins; old matches stay credited to the deleted ID (now gone) |
-| Membership changes between a match's insert and its delete | the decrement hits the *current* members, not the original winners |
-| `POST /api/players/:id/win` (unused by UI) | bumps a player with no backing match [VERIFY: backend/server.js:248-258] |
-| Counter already 0 when a match is deleted | `MAX(0, …)` swallows the decrement, so the counter stays wrong |
+### 3.2 Player Elo for duos
 
-**Alternative:** derive both counts on read:
-```sql
-SELECT t.*, (SELECT COUNT(*) FROM matches m WHERE m.winner_id = t.id) AS wins FROM teams t …
 ```
-`idx_matches_winner_id` already exists, so this is an index lookup per team. [VERIFY: backend/server.js:74] Player wins would still depend on current membership. To make player wins historically correct, store the winning player IDs per match (e.g. a `match_players` table).
-
-## 5. Matchmaker
-
-### 5.1 Validation and flow
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:157-204]
-
-1. `parseInt` each of the 4 selections and drop NaNs. Require exactly 2 per side. [VERIFY: frontend/src/components/BeerpongScoreboard.js:158-164]
-2. Require 4 distinct IDs via `new Set(allIds).size !== 4`. [VERIFY: frontend/src/components/BeerpongScoreboard.js:166-170]
-3. Fetch players and teams again, then call `findOrCreateTeam` sequentially for A and then B. [VERIFY: frontend/src/components/BeerpongScoreboard.js:176-188]
-4. Fetch teams a third time so `mmResult` can show the team names. [VERIFY: frontend/src/components/BeerpongScoreboard.js:190-194]
-5. Save goes through `handleRecordMatch`, the same path as manual entry. [VERIFY: frontend/src/components/BeerpongScoreboard.js:206-213]
-
-Step 3 passes the same `currentTeams` to both calls. If teams A and B were both new, B's lookup doesn't see A, but that doesn't matter because their names differ.
-
-### 5.2 Shuffle
-```js
-const presentPlayers = players.filter(p => p.is_present);
-if (presentPlayers.length < 4) alert(...);
-const shuffled = [...presentPlayers].sort(() => 0.5 - Math.random());
-A = {shuffled[0], shuffled[1]};  B = {shuffled[2], shuffled[3]};
+R̄_A = mean(rating of A's current members) ,  R̄_B likewise
+E   = expectedScore(R̄_A, R̄_B)
+δ   = K · (S_A − E)
+every member of A: += δ ;  every member of B: −= δ
 ```
-[VERIFY: frontend/src/components/BeerpongScoreboard.js:215-224]
+"A duo plays at its members' average rating, both members move by the same amount." [VERIFY: backend/server.js:351-360]
+- Rating updates only when both sides have at least one existing player. W/L/streak bookkeeping (`record`) still runs for any member who does exist. [VERIFY: backend/server.js:354] [VERIFY: backend/server.js:361-362]
+- With equal side sizes (2 vs 2 in every UI flow) the total of all player ratings is preserved. With unequal sizes it is not (`|A|·δ ≠ |B|·δ`). The API accepts any non-empty `player_ids` list. [VERIFY: backend/server.js:496]
 
-A random comparator is **not** a uniform shuffle. The comparator is inconsistent, and the result depends on the engine's sort algorithm. Measured in Node 24 (V8), 200,000 trials, N = 6:
+### 3.3 Worked numbers (checked by running lines 306-309)
 
-| player index k | 0 | 1 | 2 | 3 | 4 | 5 |
-|----------------|---|---|---|---|---|---|
-| P(shuffled[0] = k) | 0.286 | 0.109 | 0.143 | 0.192 | 0.124 | 0.147 |
-| uniform | 0.167 | 0.167 | 0.167 | 0.167 | 0.167 | 0.167 |
+| Match | E_A | Δ | R_A | R_B |
+|-------|-----|---|-----|-----|
+| start | — | — | 1000 | 1000 |
+| A wins | 0.5000 | 16.000 | 1016.00 | 984.00 |
+| A wins | 0.5459 | 14.530 | 1030.53 | 969.47 |
+| A wins | 0.5870 | 13.217 | 1043.75 | 956.25 |
 
-`players` arrives sorted by `wins DESC, name ASC` [VERIFY: backend/server.js:226], so the bias depends on standings. The top-ranked player ends up first on Side A far more often than chance. A Fisher–Yates shuffle fixes this:
+Upset example: a 1000-rated side beating a 1200-rated side gains 24.31; a favourite win would have gained only 7.69 (E = 0.7597).
 
-```js
-for (let i = a.length - 1; i > 0; i--) {
-  const j = Math.floor(Math.random() * (i + 1));
-  [a[i], a[j]] = [a[j], a[i]];
-}
+Output is `Math.round`ed; the replay keeps full precision internally. [VERIFY: backend/server.js:365]
+
+### 3.4 Order dependence
+
+Elo depends on order. The replay orders by `created_at, id`. `created_at` is SQLite `CURRENT_TIMESTAMP` with one-second resolution, so `id` breaks ties between matches in the same second. [VERIFY: backend/server.js:63] [VERIFY: backend/server.js:315]
+
+### 3.5 Membership is read now, not at match time
+
+Player attribution uses today's `team_players` links. `POST /api/teams` always deletes and re-inserts the links of an existing team name. [VERIFY: backend/server.js:492-511] So:
+- A deleted and re-added player (new id, same name) gets back the old team's whole history. This is intended: "a player who was deleted and re-added gets their team back". [VERIFY: backend/server.js:492-493]
+- Re-linking a team name to different players (only possible through a direct API call, because the UI derives the name from the member names) would move past results to the new members.
+
+## 4. Streaks and "tonight"
+
 ```
+won  : streak = max(streak, 0) + 1
+lost : streak = min(streak, 0) − 1
+```
+[VERIFY: backend/server.js:325-334]
+`tonight` is true when `m.session_id === currentSession().id`. [VERIFY: backend/server.js:341]
 
-The shuffle only fills the selects. The user still has to press "Start Match". [VERIFY: frontend/src/components/BeerpongScoreboard.js:367-370]
+Client use:
+- 🔥 / 🥶 badges at |streak| ≥ 3. [VERIFY: frontend/src/components/beerpong/StandingsTab.js:12-16]
+- "On fire" card at streak ≥ 2. [VERIFY: frontend/src/components/beerpong/StandingsTab.js:110-114]
+- "Tonight" standings sort by tonight wins → tonight win% → rating. "All time" sorts by rating → wins. [VERIFY: frontend/src/components/beerpong/StandingsTab.js:72-80]
+- Best duo: ≥ 3 games, highest win% then rating. [VERIFY: frontend/src/components/beerpong/StandingsTab.js:10] [VERIFY: frontend/src/components/beerpong/StandingsTab.js:82-84]
+
+## 5. Head-to-head (`/api/players/:id/stats`)
+
+For each match containing the player: `mine` = the player's side, `theirs` = the other side, `won` = whether the player's side won. Every other member of `mine` is a partner and every member of `theirs` is an opponent; both are counted with `played++` and `wins += won`. [VERIFY: backend/server.js:412-421]
+Sorted by games played, then wins. [VERIFY: backend/server.js:423]
+Client picks the **best partner** (≥ 2 games, best win%) and the **nemesis** (most losses against). [VERIFY: frontend/src/components/beerpong/StandingsTab.js:28-33]
+
+## 6. Team identity and deletion
+
+- Team name = members' names sorted and joined with `" & "`, so a duo maps to one team regardless of selection order. [VERIFY: frontend/src/components/beerpong/logic.js:34-35]
+- Deleting a team deletes its matches first (FK without cascade), in one transaction. [VERIFY: backend/server.js:525-543] Every rating that depended on those matches changes on the next read. The UI warns about this before deleting. [VERIFY: frontend/src/components/beerpong/StandingsTab.js:88-92]
+
+## 7. Shuffling and pairing
+
+Fisher–Yates: [VERIFY: frontend/src/components/beerpong/logic.js:16-24]
+```
+for i = n−1 … 1: j ~ U{0..i}; swap(a[i], a[j])     → every permutation has probability 1/n!
+```
+The previous code used `sort(() => 0.5 − Math.random())`; the comment records why that changed. Empirical, 240,000 shuffles of 4 elements in Node 24:
+
+| Method | Distinct orders | Min count | Max count | Expected each |
+|--------|-----------------|-----------|-----------|---------------|
+| `shuffle` (Fisher–Yates) | 24 | 9,777 | 10,163 | 10,000 |
+| `sort(random comparator)` | 24 | 3,655 | 44,818 | 10,000 |
+
+`pairUp` = shuffle, then take consecutive pairs; with an odd count the last player is the `leftover`. [VERIFY: frontend/src/components/beerpong/logic.js:26-32]
+
+## 8. Winner stays on
+
+```
+order = [holder, challenger, w1, w2, …]
+winner = holder     → order' = [holder, w1, …, challenger] ; streak+1
+winner = challenger → order' = [challenger, w1, …, holder] ; streak = 1
+```
+[VERIFY: frontend/src/components/beerpong/logic.js:42-48]
+Empirical: `{order:[1,2,3,4], streak:2}` → winner 1 → `{order:[1,3,4,2], streak:3}`; winner 2 → `{order:[2,3,4,1], streak:1}`.
+
+UI details:
+- Free players = present players not in any queued team. [VERIFY: frontend/src/components/beerpong/PlayTab.js:139-142]
+- "Loot duo's" pairs all free players at random. [VERIFY: frontend/src/components/beerpong/PlayTab.js:166-170]
+- Removing index 0 resets the streak. [VERIFY: frontend/src/components/beerpong/PlayTab.js:172]
+- A notification fires at streak ≥ 3. [VERIFY: frontend/src/components/beerpong/PlayTab.js:181]
+
+## 9. Single-elimination tournament
+
+### 9.1 Building the bracket
+
+```
+size = smallest power of two ≥ N (min 2)       byes = size − N
+round 0: size/2 matches; match i = (team, BYE) for i < byes, else (team, team)
+rounds 1…: size/4, size/8, …, 1 empty matches
+propagate()
+```
+[VERIFY: frontend/src/components/beerpong/logic.js:55-75]
+"The first `byes` matches get a bye, so two byes never meet." Because `byes < size/2` whenever N > size/2, no first-round match is BYE vs BYE.
+
+### 9.2 `propagate`
+
+One pass over the rounds in order: an undecided match with a BYE side is won by the other side. Every decided match writes its winner into slot `a` (even index) or `b` (odd index) of match `⌊i/2⌋` in the next round. `champion = final.winner`. [VERIFY: frontend/src/components/beerpong/logic.js:77-94]
+One forward pass is enough because information only flows from round r to r+1, and round r is finished before round r+1 is visited.
+
+### 9.3 Recording a result
+
+Copy the rounds, set scores and `match_id`, `winner = scoreA > scoreB ? a : b`, then propagate again. [VERIFY: frontend/src/components/beerpong/logic.js:96-104]
+The client winner rule matches the server's (`scoreA > scoreB ? teamA : teamB`), because the bracket passes `m.a, m.b` as team A/B to `recordMatch`. [VERIFY: backend/server.js:621] [VERIFY: frontend/src/components/beerpong/PlayTab.js:262-263]
+
+### 9.4 Empirical bracket shapes (this analysis)
+
+| Teams | Rounds | R1 matches | Byes | Round 2 seeds |
+|-------|--------|-----------|------|---------------|
+| 2 | 1 | 1 | 0 | — |
+| 3 | 2 | 2 | 1 | `[1, null]` |
+| 5 | 3 | 4 | 3 | `[1,2], [3,null]` |
+| 6 | 3 | 4 | 2 | `[1,2], [null,null]` |
+| 9 | 4 | 8 | 7 | `[1,2], [3,4], [5,6], [7,null]` |
+
+A 5-team bracket where side A always wins crowned team 1 after exactly 4 recorded results (N − 1, as expected for single elimination).
+
+Byes go to the first teams of the list. Tournament creation shuffles the team ids first, so who gets a bye is random. [VERIFY: frontend/src/components/beerpong/PlayTab.js:249-252]
+
+### 9.5 Round names
+
+Last round "Finale", then "Halve finale", "Kwartfinale", otherwise "Ronde k". [VERIFY: frontend/src/components/beerpong/logic.js:106-112]
+
+## 10. Score validation (client and server agree)
+
+| Rule | Client (`scoreProblem`) | Server |
+|------|-------------------------|--------|
+| empty → invalid (not 0) | [VERIFY: frontend/src/components/beerpong/logic.js:4] | [VERIFY: backend/server.js:606-607] |
+| integer ≥ 0 | [VERIFY: frontend/src/components/beerpong/logic.js:9] | [VERIFY: backend/server.js:614-616] |
+| no tie | [VERIFY: frontend/src/components/beerpong/logic.js:10] | [VERIFY: backend/server.js:617-619] |
+| distinct teams | [VERIFY: frontend/src/components/BeerpongScoreboard.js:71] | [VERIFY: backend/server.js:611-613] |
+| winner | n/a | derived, a client `winner_id` is ignored [VERIFY: backend/server.js:602] |
 
 ## Verification checklist
-- [x] Winner rule table derived from line 142, NaN behavior from JS comparison semantics
-- [x] Transaction statements copied from `server.js`
-- [x] Re-link gap traced through both the frontend early return and the backend branch
-- [x] Shuffle bias measured, not assumed
+
+- [x] Elo formula matches lines 309, 345 and 357; worked numbers come from executing those lines.
+- [x] Shuffle and bracket claims tested by importing an unmodified copy of `logic.js`.
+- [x] Winner rule shown identical on client and server.
