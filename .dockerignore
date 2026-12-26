@@ -1,0 +1,6 @@
+**/node_modules
+frontend/build
+backend/wheels.db*
+backend/backups
+.git
+.env

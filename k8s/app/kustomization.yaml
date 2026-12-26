@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Synced by Argo CD (k8s/bootstrap/argocd-application.yaml).
+# The image tags below are rewritten by .github/workflows/deploy.yml on every push to main.
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - backend.yaml
+  - frontend.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+
+images:
+  - name: ghcr.io/atp-h/spin-app-backend
+    newTag: bootstrap
+  - name: ghcr.io/atp-h/spin-app-frontend
+    newTag: bootstrap

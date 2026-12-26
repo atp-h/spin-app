@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spin-data
+  namespace: spin-app
+  labels:
+    app.kubernetes.io/name: spin-backend
+    app.kubernetes.io/part-of: spin-app
+  annotations:
+    description: "SQLite database (wheels.db) and its daily backups (backups/). rook-ceph-block is replicated and uses reclaimPolicy Retain."
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: rook-ceph-block
+  resources:
+    requests:
+      storage: 2Gi

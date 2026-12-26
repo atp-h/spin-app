@@ -32,7 +32,9 @@ Interactive spin-the-wheel web application and Beerpong competition manager with
 ## 🛠 Tech Stack
 - **Frontend**: React 18 (Create React App), plain CSS.
 - **Backend**: Node.js, Express, SQLite (`better-sqlite3`).
-- **Containerization**: Docker & Docker Compose.
+- **Runtime**: Node.js 22 LTS.
+- **Containerization**: Docker & Docker Compose; Kubernetes (k3s) with Argo CD for production.
+- **CI/CD**: GitHub Actions → GHCR → Argo CD.
 
 ## 📁 Project Structure
 
@@ -57,13 +59,102 @@ spin-app/
 │   ├── test/api.test.js         # API tests (node:test)
 │   ├── wheels.db                # SQLite database (live data, not for git)
 │   └── backups/                 # Daily backups
+├── k8s/
+│   ├── app/                     # Manifests Argo CD syncs (namespace, PVC, deployments, ingress, network policies)
+│   └── bootstrap/               # One-time: TLS issuer, Argo CD Application, data-migration pod
+├── .github/workflows/deploy.yml # Test → build images → bump tags in k8s/app
+├── docs/
+│   ├── kubernetes.md            # Full deployment runbook
+│   └── analysis/                # Code-grounded technical documentation
 ├── Dockerfile.frontend / Dockerfile.backend / docker-compose.yml
 └── nginx.conf                   # Example reverse proxy
 ```
 
 ## 🚀 Getting Started
 
-### Using Docker (Recommended)
+Three ways to run it:
+
+| Option | Use for |
+|--------|---------|
+| [Kubernetes + Argo CD](#install-on-kubernetes-production) | Production at https://spin.tuanpham.nl, auto-deployed on every push to `main` |
+| [Docker Compose](#using-docker-compose) | A single host |
+| [Local development](#local-development-without-docker) | Working on the code |
+
+### Install on Kubernetes (production)
+
+```
+push to main ─▶ GitHub Actions: test ─▶ build ghcr.io/atp-h/spin-app-{backend,frontend}:sha-<7>
+                                     ─▶ commit the new tags to k8s/app/kustomization.yaml
+Argo CD (in the cluster) ─▶ notices the commit (≈2-3 min) ─▶ rolls out the new version
+
+Internet ─▶ Cloudflare ─▶ router :443 ─▶ Traefik (192.168.1.240) ─▶ /api → backend, / → frontend
+```
+
+**Requirements:** a cluster with Traefik, cert-manager and the `rook-ceph-block` storage class (the k3s homelab has all three). You also need `kubectl` and `helm` with cluster-admin access, and the domain `tuanpham.nl` on Cloudflare.
+
+#### 1. Network and DNS (once, outside the cluster)
+- Router: forward TCP **443** (and **80**, for the HTTPS redirect) to `192.168.1.240`.
+- Cloudflare DNS: point `spin` at your public IP (proxied) and set SSL/TLS mode to **Full (strict)**.
+- Cloudflare API token with **Zone → DNS → Edit** on `tuanpham.nl` (used for the Let's Encrypt certificate).
+
+#### 2. Build the first images
+Push to `main`. The **Test, build & deploy** workflow runs the tests, pushes both images to GHCR and commits the image tags.
+GHCR creates new packages as **private**. Make both public (GitHub → Packages → `spin-app-backend` / `spin-app-frontend` → Package settings → Change visibility), or the cluster cannot pull them.
+
+#### 3. TLS certificate issuer
+```bash
+kubectl -n cert-manager create secret generic cloudflare-api-token --from-literal=api-token='<CLOUDFLARE_TOKEN>'
+ACME_EMAIL='<your email>' envsubst < k8s/bootstrap/cluster-issuer.yaml | kubectl apply -f -
+kubectl get clusterissuer letsencrypt-cloudflare          # READY should be True
+```
+
+#### 4. Argo CD
+Already installed on the homelab cluster (chart 10.20.14, Argo CD v3.6.7). To install or upgrade it:
+```bash
+helm repo add argo https://argoproj.github.io/argo-helm && helm repo update
+helm upgrade --install argocd argo/argo-cd --version 10.20.14 \
+  -n argocd --create-namespace -f ~/homelab/helm/argocd/values.yaml
+```
+Open the UI:
+```bash
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n argocd port-forward svc/argocd-server 8080:443    # https://localhost:8080, user admin
+```
+
+#### 5. Namespace, PIN and storage
+```bash
+kubectl apply -f k8s/app/namespace.yaml
+kubectl -n spin-app create secret generic spin-app-secrets --from-literal=APP_PIN='<pin>'   # '' = no PIN
+kubectl apply -f k8s/app/pvc.yaml
+```
+
+#### 6. Move the existing data (optional)
+Skip this step to start with an empty database. To keep the data from a Docker Compose install:
+```bash
+# on the Docker host: stop the old backend so SQLite writes everything into wheels.db
+docker compose stop backend
+# copy backend/wheels.db to this machine, then:
+kubectl apply -f k8s/bootstrap/migrate-pod.yaml
+kubectl -n spin-app wait --for=condition=Ready pod/spin-migrate
+kubectl cp ./wheels.db spin-app/spin-migrate:/data/wheels.db
+kubectl -n spin-app delete pod spin-migrate
+```
+
+#### 7. Hand over to Argo CD
+```bash
+kubectl apply -f k8s/bootstrap/argocd-application.yaml
+kubectl -n argocd get application spin-app -w                # wait for Synced / Healthy
+```
+
+#### 8. Check it works
+```bash
+kubectl -n spin-app get pods,ingress,certificate
+curl -s https://spin.tuanpham.nl/api/version
+```
+
+**From then on:** push to `main` and the new version is live in ~5 minutes. To roll back, `git revert` the `deploy: spin-app sha-…` commit and push. See [docs/kubernetes.md](docs/kubernetes.md) for backups, logs and design notes.
+
+### Using Docker Compose
 
 1. Optionally create a `.env` file next to `docker-compose.yml`:
    ```bash
@@ -80,6 +171,8 @@ spin-app/
 
 ### Local Development (without Docker)
 
+Requires Node.js 22.
+
 ```bash
 npm run install:all
 npm run dev          # backend on :5000, frontend on :3000
@@ -88,8 +181,8 @@ npm run dev          # backend on :5000, frontend on :3000
 ### Tests
 
 ```bash
-cd backend && npm test       # API tests on a throwaway database
-cd frontend && npm test      # component and logic tests
+cd backend && npm ci && npm test              # API tests on a throwaway database
+cd frontend && npm ci && CI=true npm test     # component and logic tests
 ```
 
 ## ⚙️ Configuration (backend environment)
