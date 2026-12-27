@@ -29,7 +29,7 @@ Secrets are never in git. They are created by hand (steps 2 and 4).
 
 ### 1. First image build
 Push the repo to `main`. The workflow builds `sha-<7>` images and commits the tags.
-GHCR creates new packages as **private**. Make both packages public (GitHub → your profile → Packages → `spin-app-backend` / `spin-app-frontend` → Package settings → Change visibility). Alternatively, add an `imagePullSecret`.
+The packages inherit the public visibility of the repository, so no pull secret is needed (verified: anonymous pulls return 200). If they ever become private, make them public under Package settings or add an `imagePullSecret`.
 
 ### 2. TLS issuer
 ```bash
