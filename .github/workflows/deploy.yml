@@ -10,6 +10,7 @@ on:
       - "k8s/**"
       - "docs/**"
       - "**/*.md"
+      - ".github/dependabot.yml"
   pull_request:
     branches: [main]
   workflow_dispatch:

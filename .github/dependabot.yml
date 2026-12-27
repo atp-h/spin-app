@@ -1,0 +1,59 @@
+version: 2
+
+# Weekly version updates. Minor/patch bumps are grouped into one PR per
+# directory to keep the noise down; major bumps get their own PR.
+# PRs run the test + build jobs of deploy.yml; merging one deploys it.
+updates:
+  - package-ecosystem: npm
+    directory: /backend
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      backend-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      frontend-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # react-scripts 5 is the last CRA release; majors of its toolchain
+      # (and React itself) need a deliberate migration, not a bot PR.
+      - dependency-name: react-scripts
+        update-types: [version-update:semver-major]
+      - dependency-name: react
+        update-types: [version-update:semver-major]
+      - dependency-name: react-dom
+        update-types: [version-update:semver-major]
+
+  # Root package.json only holds dev tooling (concurrently); no lockfile.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+
+  # Base images in Dockerfile.backend / Dockerfile.frontend (node:22-alpine).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    ignore:
+      # Stay on the Node 22 LTS line; move majors by hand.
+      - dependency-name: node
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
