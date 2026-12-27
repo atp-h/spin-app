@@ -99,7 +99,7 @@ Internet ─▶ Cloudflare ─▶ router :443 ─▶ Traefik (192.168.1.240) ─
 
 #### 2. Build the first images
 Push to `main`. The **Test, build & deploy** workflow runs the tests, pushes both images to GHCR and commits the image tags.
-GHCR creates new packages as **private**. Make both public (GitHub → Packages → `spin-app-backend` / `spin-app-frontend` → Package settings → Change visibility), or the cluster cannot pull them.
+Because the repository is public, the packages are public too, so the cluster pulls them without credentials. If they ever show as private (GitHub → Packages → Package settings), make them public or add an `imagePullSecret`.
 
 #### 3. TLS certificate issuer
 ```bash
