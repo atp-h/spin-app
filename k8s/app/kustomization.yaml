@@ -4,15 +4,17 @@ kind: Kustomization
 # Synced by Argo CD (k8s/bootstrap/argocd-application.yaml).
 # The image tags below are rewritten by .github/workflows/deploy.yml on every push to main.
 resources:
-  - namespace.yaml
-  - pvc.yaml
-  - backend.yaml
-  - frontend.yaml
-  - ingress.yaml
-  - networkpolicy.yaml
+- namespace.yaml
+- pvc.yaml
+- backend.yaml
+- frontend.yaml
+- ingress.yaml
+- networkpolicy.yaml
 
 images:
-  - name: ghcr.io/atp-h/spin-app-backend
-    newTag: bootstrap
-  - name: ghcr.io/atp-h/spin-app-frontend
-    newTag: bootstrap
+- name: ghcr.io/atp-h/spin-app-backend
+  newName: ghcr.io/atp-h/spin-app-backend
+  newTag: sha-5d11da2
+- name: ghcr.io/atp-h/spin-app-frontend
+  newName: ghcr.io/atp-h/spin-app-frontend
+  newTag: sha-5d11da2
