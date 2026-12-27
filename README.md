@@ -1,4 +1,4 @@
-# Spin The Wheel & Beerpong Hub
+# Spin The Wheel & Beerpong - Web Application
 
 Interactive spin-the-wheel web application and Beerpong competition manager with React frontend and Node.js backend. Built for a group of friends on their phones: everything syncs live between devices.
 
