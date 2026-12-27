@@ -14,7 +14,7 @@ resources:
 images:
 - name: ghcr.io/atp-h/spin-app-backend
   newName: ghcr.io/atp-h/spin-app-backend
-  newTag: sha-14a0a20
+  newTag: sha-ccb8423
 - name: ghcr.io/atp-h/spin-app-frontend
   newName: ghcr.io/atp-h/spin-app-frontend
-  newTag: sha-14a0a20
+  newTag: sha-ccb8423
